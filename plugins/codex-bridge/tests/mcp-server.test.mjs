@@ -17,6 +17,12 @@ import {
 import { readCodexProfile } from '../server/codex-account.mjs';
 import { JobStore, normalizeProjectPath } from '../server/job-store.mjs';
 import { listAvailableSkills, resolveSkillsPromptBlock } from '../server/skill-resolver.mjs';
+import {
+  hasCodexGlobalAgentsMd,
+  parseRuleFrontmatter,
+  resolveRulesPromptBlock,
+} from '../server/rule-resolver.mjs';
+import { ConfigStore } from '../server/config-store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -367,17 +373,44 @@ test('normalizeProjectPath 与 JobStore.deleteJob 应支持按项目筛选清空
 });
 
 test('skill-resolver 应准确发现技能、注入只读绝对路径且不自动附加 --add-dir', () => {
-  const skills = listAvailableSkills();
-  const rpxSkill = skills.find((s) => s.name === 'rpx-to-ureport');
-  assert.ok(rpxSkill, '应能在本机技能目录发现 rpx-to-ureport');
-  assert.ok(rpxSkill.skillMdPath.endsWith('SKILL.md'));
-  assert.ok(rpxSkill.scripts.some((p) => p.includes('extract_rpx.py')));
+  const tmpSkillsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-skill-resolver-'));
+  try {
+    // 构造隔离的技能根目录，避免强依赖本机 ~/.agents/skills 或 ~/.gemini/config/skills 状态
+    const nativeDir = path.join(tmpSkillsRoot, 'native-skills');
+    const customDir = path.join(tmpSkillsRoot, 'custom-skills');
+    const rpxDir = path.join(customDir, 'rpx-to-ureport');
+    fs.mkdirSync(path.join(rpxDir, 'scripts'), { recursive: true });
+    fs.writeFileSync(
+      path.join(rpxDir, 'SKILL.md'),
+      '---\nname: rpx-to-ureport\ndescription: 解析润乾报表\n---\n# rpx-to-ureport\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(rpxDir, 'scripts', 'extract_rpx.py'), 'print("ok")\n', 'utf8');
 
-  const resolved = resolveSkillsPromptBlock(['/rpx-to-ureport']);
-  assert.deepEqual(resolved.resolvedNames, ['rpx-to-ureport']);
-  assert.match(resolved.promptBlock, /\$rpx-to-ureport/);
-  assert.match(resolved.promptBlock, /只读/);
-  assert.match(resolved.promptBlock, /extract_rpx\.py/);
+    // 同时在 Codex 原生目录放同名技能，验证 inCodexNativeDir 合并标记与 $skillName 标识注入
+    const nativeRpxDir = path.join(nativeDir, 'rpx-to-ureport');
+    fs.mkdirSync(nativeRpxDir, { recursive: true });
+    fs.writeFileSync(path.join(nativeRpxDir, 'SKILL.md'), '---\nname: rpx-to-ureport\n---\n', 'utf8');
+
+    const customRoots = [
+      { dir: customDir, codexNative: false, scope: 'user' },
+      { dir: nativeDir, codexNative: true, scope: 'user' },
+    ];
+    const skills = listAvailableSkills('', customRoots);
+    const rpxSkill = skills.find((s) => s.name === 'rpx-to-ureport');
+    assert.ok(rpxSkill, '应能在自定义技能目录发现 rpx-to-ureport');
+    assert.ok(rpxSkill.skillMdPath.endsWith('SKILL.md'));
+    assert.ok(rpxSkill.scripts.some((p) => p.includes('extract_rpx.py')));
+    assert.equal(rpxSkill.inCodexNativeDir, true);
+
+    const resolved = resolveSkillsPromptBlock(['/rpx-to-ureport'], '', customRoots);
+    assert.deepEqual(resolved.resolvedNames, ['rpx-to-ureport']);
+    assert.match(resolved.promptBlock, /\$rpx-to-ureport/);
+    assert.match(resolved.promptBlock, /只读/);
+    assert.match(resolved.promptBlock, /extract_rpx\.py/);
+  } finally {
+    fs.rmSync(tmpSkillsRoot, { recursive: true, force: true });
+  }
 
   // 仅在显式传 addDirs 时才附带 --add-dir
   const argsWithoutAddDir = buildCodexArgs({
@@ -679,5 +712,172 @@ test('全局空参数打开不伪造当前项目，open_codex_console 可补绑�
   } finally {
     client.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('buildCodexArgs 与 quoteCmdArg 应正确处理 GEMINI.md 原生回退配置与 Windows 引号转义', () => {
+  const execWithFallback = buildCodexArgs({
+    kind: 'exec',
+    cwd: 'C:\\repo',
+    sandbox: 'workspace-write',
+    enableGeminiFallback: true,
+    hasPrompt: true,
+  });
+  const fallbackIdx = execWithFallback.indexOf('project_doc_fallback_filenames=["GEMINI.md"]');
+  assert.ok(fallbackIdx > 0);
+  assert.equal(execWithFallback[fallbackIdx - 1], '-c');
+
+  const reviewWithFallback = buildCodexArgs({
+    kind: 'review',
+    cwd: 'C:\\repo',
+    enableGeminiFallback: true,
+    hasPrompt: true,
+  });
+  assert.ok(reviewWithFallback.includes('project_doc_fallback_filenames=["GEMINI.md"]'));
+
+  const resumeArgs = buildCodexArgs({
+    kind: 'resume',
+    cwd: 'C:\\repo',
+    threadId: 'thr_1',
+    enableGeminiFallback: true,
+    hasPrompt: true,
+  });
+  assert.equal(resumeArgs.includes('project_doc_fallback_filenames=["GEMINI.md"]'), false);
+
+  const quoted = quoteCmdArg('project_doc_fallback_filenames=["GEMINI.md"]');
+  assert.equal(quoted, '"project_doc_fallback_filenames=[\\"GEMINI.md\\"]"');
+});
+
+test('rule-resolver 应正确执行扫描、去重、兜底、排除、分级预算降级与 resume 显式追加', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-rules-test-'));
+  const projRulesDir = path.join(tmpRoot, 'proj', '.agents', 'rules');
+  const globalRulesDir = path.join(tmpRoot, 'global-rules');
+  const codexHomeWithAgents = path.join(tmpRoot, 'codex-with-agents');
+  const codexHomeEmpty = path.join(tmpRoot, 'codex-empty');
+  const globalGeminiFile = path.join(tmpRoot, 'GEMINI.md');
+
+  fs.mkdirSync(projRulesDir, { recursive: true });
+  fs.mkdirSync(globalRulesDir, { recursive: true });
+  fs.mkdirSync(codexHomeWithAgents, { recursive: true });
+  fs.mkdirSync(codexHomeEmpty, { recursive: true });
+
+  try {
+    // 准备项目规则：always_on、同名覆盖全局、条件规则、超大规则
+    fs.writeFileSync(
+      path.join(projRulesDir, 'code-style.md'),
+      '---\ntrigger: always_on\ndescription: 项目编码规范\n---\n项目级：所有新增函数必须写中文注释。\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(projRulesDir, 'api-rule.md'),
+      '---\ntrigger: glob\nglobs: src/api/**\ndescription: 接口层约束\n---\n接口必须校验鉴权。\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(projRulesDir, 'huge-rule.md'),
+      `---\ntrigger: always_on\ndescription: 超大规范文档\n---\n${'A'.repeat(4500)}\n`,
+      'utf8',
+    );
+
+    // 准备全局规则：同名被项目覆盖、普通 always_on、codex:false 排除、配置名单排除
+    fs.writeFileSync(
+      path.join(globalRulesDir, 'code-style.md'),
+      '---\ntrigger: always_on\n---\n全局级：应当被项目同名规则覆盖。\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(globalRulesDir, 'global-always.md'),
+      '全局常驻规则：禁止硬编码密钥。\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(globalRulesDir, 'chat-only.md'),
+      '---\ntrigger: always_on\ncodex: false\n---\n仅主对话生效的交互规则。\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(globalRulesDir, 'excluded-by-cfg.md'),
+      '---\ntrigger: always_on\n---\n通过插件配置排除的规则。\n',
+      'utf8',
+    );
+
+    // 准备 Codex AGENTS.md 与全局兜底 GEMINI.md
+    fs.writeFileSync(path.join(codexHomeWithAgents, 'AGENTS.md'), '# Codex Global\n已同步。', 'utf8');
+    fs.writeFileSync(globalGeminiFile, '全局 GEMINI 兜底约束：必须使用中文注释。\n', 'utf8');
+
+    assert.equal(hasCodexGlobalAgentsMd(codexHomeWithAgents), true);
+    assert.equal(hasCodexGlobalAgentsMd(codexHomeEmpty), false);
+
+    // 1. 存在 ~/.codex/AGENTS.md 时：不启用全局 GEMINI 兜底，条件规则不自动带入，超 4KB 自动降级为路径
+    const res1 = resolveRulesPromptBlock({
+      autoInject: true,
+      excludedRules: ['excluded-by-cfg'],
+      nativeFallbackEnabled: true,
+      customProjectDirs: [projRulesDir],
+      customGlobalRulesDir: globalRulesDir,
+      customCodexHome: codexHomeWithAgents,
+      customGlobalGeminiPaths: [globalGeminiFile],
+    });
+    assert.deepEqual(res1.meta.inlineRules, ['code-style', 'global-always']);
+    assert.deepEqual(res1.meta.pathRules, ['huge-rule']);
+    assert.deepEqual(res1.meta.excludedRules.sort(), ['chat-only', 'excluded-by-cfg']);
+    assert.equal(res1.meta.globalFallbackUsed, false);
+    assert.equal(res1.meta.nativeFallbackEnabled, true);
+    assert.match(res1.promptBlock, /项目级：所有新增函数必须写中文注释/);
+    assert.equal(res1.promptBlock.includes('全局级：应当被项目同名规则覆盖'), false);
+    assert.equal(res1.promptBlock.includes('接口必须校验鉴权'), false);
+    assert.match(res1.promptBlock, /超出内联预算/);
+    assert.match(res1.promptBlock, /在非交互执行模式下可忽略/);
+
+    // 2. 缺失 ~/.codex/AGENTS.md 时：自动启用全局 GEMINI.md 兜底，同时验证显式条件规则与缺失规则告警
+    const res2 = resolveRulesPromptBlock({
+      autoInject: true,
+      explicitRules: ['api-rule', 'not-exist-rule'],
+      customProjectDirs: [projRulesDir],
+      customGlobalRulesDir: globalRulesDir,
+      customCodexHome: codexHomeEmpty,
+      customGlobalGeminiPaths: [globalGeminiFile],
+    });
+    assert.equal(res2.meta.globalFallbackUsed, true);
+    assert.ok(res2.meta.inlineRules.includes('api-rule'));
+    assert.ok(res2.meta.inlineRules.includes('global-GEMINI'));
+    assert.deepEqual(res2.meta.missingRules, ['not-exist-rule']);
+    assert.match(res2.promptBlock, /接口必须校验鉴权/);
+    assert.match(res2.promptBlock, /全局 GEMINI 兜底约束/);
+
+    // 3. 模拟 codex_resume：关闭 autoInject 但显式追加条件规则，不应重复带入 always_on
+    const resResume = resolveRulesPromptBlock({
+      autoInject: false,
+      includeGlobalFallback: false,
+      explicitRules: ['api-rule'],
+      customProjectDirs: [projRulesDir],
+      customGlobalRulesDir: globalRulesDir,
+      customCodexHome: codexHomeEmpty,
+      customGlobalGeminiPaths: [globalGeminiFile],
+    });
+    assert.deepEqual(resResume.meta.inlineRules, ['api-rule']);
+    assert.equal(resResume.meta.globalFallbackUsed, false);
+    assert.equal(resResume.promptBlock.includes('全局常驻规则'), false);
+
+    // 4. ConfigStore 清洗 autoInjectRules 与 excludedRules
+    const cfgDir = path.join(tmpRoot, 'cfg');
+    const store = new ConfigStore(cfgDir);
+    assert.equal(store.getConfig().autoInjectRules, true);
+    assert.deepEqual(store.getConfig().excludedRules, []);
+    const saved = store.saveConfig({
+      autoInjectRules: false,
+      excludedRules: 'grill-me-rule.md, chat-style，chat-style',
+    });
+    assert.equal(saved.autoInjectRules, false);
+    assert.deepEqual(saved.excludedRules, ['grill-me-rule', 'chat-style']);
+
+    // 5. parseRuleFrontmatter 正确解析折叠 description 与 codex: false
+    const parsed = parseRuleFrontmatter('---\ntrigger: model_decision\ncodex: false\ndescription: >-\n  第一行\n  第二行\n---\n正文内容');
+    assert.equal(parsed.trigger, 'model_decision');
+    assert.equal(parsed.codexDisabled, true);
+    assert.equal(parsed.description, '第一行 第二行');
+    assert.equal(parsed.body, '正文内容');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

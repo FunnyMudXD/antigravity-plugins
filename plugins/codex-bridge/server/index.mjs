@@ -9,6 +9,7 @@ import { JobStore } from './job-store.mjs';
 import { executeCodexTask, rollbackCodexJob, runCodexDoctor } from './codex-runner.mjs';
 import { fetchLiveCodexRateLimits, readCodexProfile } from './codex-account.mjs';
 import { listAvailableSkills, resolveSkillsPromptBlock } from './skill-resolver.mjs';
+import { resolveRulesPromptBlock } from './rule-resolver.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -150,6 +151,15 @@ const TOOLS = [
           items: { type: 'string' },
           description: '可选：需要透传给 GPT 的技能名称列表（如 ["rpx-to-ureport"]），服务端会自动解析并注入 SKILL.md 与 scripts/references 只读绝对路径',
         },
+        rules: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：需要显式透传的条件约束规则名称列表（用于按需激活 glob / model_decision / manual 规则）',
+        },
+        inject_rules: {
+          type: 'boolean',
+          description: '可选：是否启用 Antigravity 约束规则自动透传与项目 GEMINI.md 原生回退（默认继承插件配置 autoInjectRules）',
+        },
         add_dirs: {
           type: 'array',
           items: { type: 'string' },
@@ -194,6 +204,11 @@ const TOOLS = [
         reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high'] },
         background: { type: 'boolean', description: '是否后台异步执行' },
         timeout_sec: { type: 'number', description: '超时秒数（30-1800）' },
+        rules: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：返工时新命中的条件约束规则名称列表（resume 默认不重复注入 always_on，仅追加显式指定的规则）',
+        },
         conversation_id: { type: 'string', description: '可选：所属 Antigravity 对话 ID（留空时自动从原 thread_id 任务继承）' },
         conversation_title: { type: 'string', description: '可选：所属对话简短标题' },
         project_name: { type: 'string', description: '可选：所属多文件夹项目名称（留空时自动从原任务继承）' },
@@ -230,6 +245,15 @@ const TOOLS = [
           type: 'array',
           items: { type: 'string' },
           description: '可选：需要作为审查参考挂载的技能名称列表',
+        },
+        rules: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：需要显式透传给代码审查的条件约束规则名称列表',
+        },
+        inject_rules: {
+          type: 'boolean',
+          description: '可选：是否启用 Antigravity 约束规则自动透传与项目 GEMINI.md 原生回退（默认继承插件配置 autoInjectRules）',
         },
         conversation_id: { type: 'string', description: '强烈建议传入：所属 Antigravity 对话 ID' },
         conversation_title: { type: 'string', description: '可选：所属对话简短标题' },
@@ -384,6 +408,27 @@ function formatJobTextSummary(job, options = {}) {
   if (job.missingSkills?.length) {
     lines.push(`警告 - 未找到技能（已忽略）: ${job.missingSkills.join(', ')}`);
   }
+  if (job.rulesMeta) {
+    const ruleParts = [];
+    if (job.rulesMeta.inlineRules?.length) {
+      ruleParts.push(`内联(${job.rulesMeta.inlineRules.join(', ')})`);
+    }
+    if (job.rulesMeta.pathRules?.length) {
+      ruleParts.push(`路径参考(${job.rulesMeta.pathRules.join(', ')})`);
+    }
+    if (job.rulesMeta.nativeFallbackEnabled) {
+      ruleParts.push('原生 GEMINI.md 回退已开启');
+    }
+    if (job.rulesMeta.globalFallbackUsed) {
+      ruleParts.push('已启用全局 GEMINI.md 兜底');
+    }
+    if (ruleParts.length > 0) {
+      lines.push(`约束规则: ${ruleParts.join(' | ')}`);
+    }
+    if (job.rulesMeta.missingRules?.length) {
+      lines.push(`警告 - 未找到约束规则（已忽略）: ${job.rulesMeta.missingRules.join(', ')}`);
+    }
+  }
   if (job.rolledBack) {
     lines.push(`回滚状态: 已回滚（${job.rolledBackAt || ''}）`);
   }
@@ -517,9 +562,19 @@ async function handleToolCall(name, args = {}) {
         const preset = configStore.getPreset(args.preset_id);
         const targetCwd = args.cwd || cfg.defaultCwd;
         const skillRes = resolveSkillsPromptBlock(args.skills, targetCwd);
+        const injectRules =
+          args.inject_rules !== undefined ? Boolean(args.inject_rules) : cfg.autoInjectRules;
+        const ruleRes = resolveRulesPromptBlock({
+          cwd: targetCwd,
+          explicitRules: args.rules,
+          autoInject: injectRules,
+          excludedRules: cfg.excludedRules,
+          includeGlobalFallback: injectRules,
+          nativeFallbackEnabled: injectRules,
+        });
         const rawPrompt = String(args.prompt || '');
         const prefixedPrompt = preset?.promptPrefix ? `${preset.promptPrefix}${rawPrompt}` : rawPrompt;
-        const finalPrompt = `${skillRes.promptBlock}${prefixedPrompt}`;
+        const finalPrompt = `${skillRes.promptBlock}${ruleRes.promptBlock}${prefixedPrompt}`;
         const job = await executeCodexTask(
           {
             kind: 'exec',
@@ -541,6 +596,8 @@ async function handleToolCall(name, args = {}) {
                   : cfg.defaultWorktree,
             skills: skillRes.resolvedNames,
             missingSkills: skillRes.missingNames,
+            rulesMeta: ruleRes.meta,
+            enableGeminiFallback: injectRules,
             addDirs: Array.isArray(args.add_dirs) ? args.add_dirs : [],
             timeoutSec: args.timeout_sec || preset?.timeoutSec || cfg.defaultTimeoutSec,
             background: Boolean(args.background),
@@ -572,11 +629,24 @@ async function handleToolCall(name, args = {}) {
           String(args.conversation_title || '').trim() || prevJob?.conversationTitle || '';
         const projectName =
           String(args.project_name || '').trim() || prevJob?.projectName || '';
+        // resume 默认不重复自动注入 always_on，仅当显式传入 rules 时按需追加
+        const hasExplicitResumeRules = Array.isArray(args.rules) && args.rules.length > 0;
+        const ruleRes = hasExplicitResumeRules
+          ? resolveRulesPromptBlock({
+              cwd: targetCwd,
+              explicitRules: args.rules,
+              autoInject: false,
+              excludedRules: cfg.excludedRules,
+              includeGlobalFallback: false,
+              nativeFallbackEnabled: false,
+            })
+          : { promptBlock: '', meta: null };
+        const finalResumePrompt = `${ruleRes.promptBlock}${String(args.prompt || '')}`;
         const job = await executeCodexTask(
           {
             kind: 'resume',
             source: args.source || 'model',
-            prompt: args.prompt,
+            prompt: finalResumePrompt,
             cwd: targetCwd,
             conversationId,
             conversationTitle,
@@ -586,6 +656,8 @@ async function handleToolCall(name, args = {}) {
             model: args.model !== undefined ? args.model : cfg.defaultModel,
             reasoningEffort: args.reasoning_effort || '',
             sandbox: 'workspace-write',
+            rulesMeta: ruleRes.meta,
+            enableGeminiFallback: false,
             timeoutSec: args.timeout_sec || cfg.defaultTimeoutSec,
             background: Boolean(args.background),
           },
@@ -603,13 +675,23 @@ async function handleToolCall(name, args = {}) {
         const preset = configStore.getPreset(args.preset_id);
         const targetCwd = args.cwd || cfg.defaultCwd;
         const skillRes = resolveSkillsPromptBlock(args.skills, targetCwd);
+        const injectRules =
+          args.inject_rules !== undefined ? Boolean(args.inject_rules) : cfg.autoInjectRules;
+        const ruleRes = resolveRulesPromptBlock({
+          cwd: targetCwd,
+          explicitRules: args.rules,
+          autoInject: injectRules,
+          excludedRules: cfg.excludedRules,
+          includeGlobalFallback: injectRules,
+          nativeFallbackEnabled: injectRules,
+        });
         const userPrompt = String(args.prompt || '').trim();
         const presetPrefix = String(preset?.promptPrefix || '').trim();
         const baseReviewPrompt =
           presetPrefix && userPrompt
             ? `${presetPrefix}\n\n补充重点：\n${userPrompt}`
             : presetPrefix || userPrompt;
-        const finalPrompt = `${skillRes.promptBlock}${baseReviewPrompt}`.trim();
+        const finalPrompt = `${skillRes.promptBlock}${ruleRes.promptBlock}${baseReviewPrompt}`.trim();
         const job = await executeCodexTask(
           {
             kind: 'review',
@@ -625,6 +707,8 @@ async function handleToolCall(name, args = {}) {
             sandbox: 'read-only',
             skills: skillRes.resolvedNames,
             missingSkills: skillRes.missingNames,
+            rulesMeta: ruleRes.meta,
+            enableGeminiFallback: injectRules,
             reviewMode: args.mode || 'uncommitted',
             baseBranch: args.base_branch || '',
             commitSha: args.commit_sha || '',

@@ -671,9 +671,97 @@ textarea {
   align-items: center;
 }
 
-.skill-picker-row input {
+.skill-combobox {
+  position: relative;
   flex: 1;
   min-width: 0;
+}
+
+.skill-combobox input {
+  width: 100%;
+  min-width: 0;
+}
+
+.skill-dropdown {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 40;
+  max-height: 220px;
+  overflow-y: auto;
+  background: var(--bg-2);
+  border: 1px solid var(--bd-1);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  padding: 4px;
+  box-sizing: border-box;
+}
+
+.skill-dropdown.open-up {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
+.skill-dropdown.hidden {
+  display: none;
+}
+
+.skill-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--fg-1);
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.skill-option:hover,
+.skill-option.active {
+  background: var(--info-bg);
+}
+
+.skill-option-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.skill-option-name {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skill-option-scope {
+  font-size: 10px;
+  color: var(--fg-2);
+  flex-shrink: 0;
+}
+
+.skill-option-desc {
+  font-size: 11px;
+  color: var(--fg-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skill-dropdown-empty {
+  padding: 8px;
+  font-size: 11.5px;
+  color: var(--fg-2);
+  text-align: center;
 }
 
 .skill-chip-row {

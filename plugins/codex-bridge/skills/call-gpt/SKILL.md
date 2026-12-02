@@ -18,9 +18,9 @@ description: >-
 
 | ToolName | 用途 | 核心参数 |
 | :--- | :--- | :--- |
-| `codex_exec` | 派发编码、重构、排障或只读调研任务给 GPT | `prompt` (必填), `cwd` (必填), `conversation_id` (推荐传当前对话 ID 实现监工隔离), `sandbox` (`read-only`\|`workspace-write`), `reasoning_effort` (`low`\|`medium`\|`high`), `skills` (技能名数组，如 `["rpx-to-ureport"]`), `add_dirs` (可选额外可写目录), `preset_id`, `model`, `worktree`, `background`, `timeout_sec`, `skip_git_repo_check` |
-| `codex_resume` | 基于已有会话继续追问或要求返工 | `prompt` (必填), `cwd` (必填), `thread_id` (或 `use_last: true`), `conversation_id` (留空自动继承), `model`, `reasoning_effort`, `background` |
-| `codex_review` | 让 GPT 执行只读代码审查 / 对抗性审查 | `cwd` (必填), `conversation_id`, `mode` (`uncommitted`\|`base`\|`commit`), `base_branch`, `commit_sha`, `skills`, `prompt`, `model`, `reasoning_effort`, `background` |
+| `codex_exec` | 派发编码、重构、排障或只读调研任务给 GPT | `prompt` (必填), `cwd` (必填), `conversation_id` (推荐传当前对话 ID 实现监工隔离), `sandbox` (`read-only`\|`workspace-write`), `reasoning_effort` (`low`\|`medium`\|`high`), `skills` (技能名数组，如 `["rpx-to-ureport"]`), `rules` (可选条件约束规则名数组), `inject_rules` (默认继承配置自动透传), `add_dirs` (可选额外可写目录), `preset_id`, `model`, `worktree`, `background`, `timeout_sec`, `skip_git_repo_check` |
+| `codex_resume` | 基于已有会话继续追问或要求返工 | `prompt` (必填), `cwd` (必填), `thread_id` (或 `use_last: true`), `rules` (返工时新命中的条件规则名数组), `conversation_id` (留空自动继承), `model`, `reasoning_effort`, `background` |
+| `codex_review` | 让 GPT 执行只读代码审查 / 对抗性审查 | `cwd` (必填), `conversation_id`, `mode` (`uncommitted`\|`base`\|`commit`), `base_branch`, `commit_sha`, `skills`, `rules`, `inject_rules`, `prompt`, `model`, `reasoning_effort`, `background` |
 | `codex_job_status` | 查询/长等待后台任务进度、时间线与结果 | `job_id`, `wait_sec` (推荐 `90`，任务完成时立即返回，避免空轮询) |
 | `codex_job_cancel` | 强制终止运行中的后台任务 | `job_id` (必填) |
 | `codex_job_rollback` | 按任务前无侵入 Git 快照精准回滚单次 GPT 改动 | `job_id` (必填), `force` (可选，默认 `false`，存在二次手工修改冲突时先拦截提示) |
@@ -34,6 +34,7 @@ description: >-
    - **主对话技能双保险透传**：若本轮对话激活了其他领域技能（如 `rpx-to-ureport`、`runqian-ureport-dev`、`gssy-phase2` 等），调用 `codex_exec` / `codex_review` 时必须同时做到两点：
      1. 通过结构化参数传入 `skills: ["<skill-name>"]`（服务端会自动解析并注入 `SKILL.md`、`scripts/`、`references/` 的只读绝对路径及 `$skill-name` 标记，**不**开放公共技能目录写权限）；
      2. 在 `prompt` 中专门提炼该技能的**核心红线摘要**（命名规则、输出路径、禁止事项），避免 GPT 漏读细则。
+   - **约束规则自动透传与条件规则显式传入**：`codex_exec` 与 `codex_review` 默认自动开启双层规则透传（原生回退识别项目 `GEMINI.md` + 动态扫描注入全局与项目 `always_on` 规则）；若本轮对话还命中了 `glob` / `model_decision` / `manual` 条件规则，请通过 `rules: ["<rule-name>"]` 显式透传给 GPT（`codex_resume` 默认不重复注入 `always_on`，仅在返工新命中条件规则时按需传 `rules`）。
    - 仅在确需跨目录写入（如多仓库联调）时才显式传 `add_dirs`，不要把公共技能目录传进 `add_dirs`。
    - **写码任务必带“非交互直接落盘”声明**：在发给 `codex_exec` 的 `prompt` 开头或结尾明确写明：
      > 你当前运行在非交互式 `codex exec` 环境中。不要向用户反问确认，不要只输出文字建议而不修改文件；请在上述明确的文件范围内直接完成代码修改并运行验证命令。

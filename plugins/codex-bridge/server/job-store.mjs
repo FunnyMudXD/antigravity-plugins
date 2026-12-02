@@ -108,6 +108,7 @@ export class JobStore {
       projectName: String(params.projectName || '').trim().slice(0, 120),
       skills: Array.isArray(params.skills) ? params.skills.filter(Boolean) : [],
       missingSkills: Array.isArray(params.missingSkills) ? params.missingSkills.filter(Boolean) : [],
+      rulesMeta: params.rulesMeta || null,
       addDirs: Array.isArray(params.addDirs) ? params.addDirs.filter(Boolean) : [],
       checkpoint: params.checkpoint || null,
       rolledBack: false,
@@ -136,6 +137,16 @@ export class JobStore {
                 type: 'error',
                 title: '部分指定技能未找到（已忽略）',
                 detail: params.missingSkills.join(', '),
+              },
+            ]
+          : []),
+        ...(Array.isArray(params.rulesMeta?.missingRules) && params.rulesMeta.missingRules.length > 0
+          ? [
+              {
+                ts: now,
+                type: 'error',
+                title: '部分指定约束规则未找到（已忽略）',
+                detail: params.rulesMeta.missingRules.join(', '),
               },
             ]
           : []),

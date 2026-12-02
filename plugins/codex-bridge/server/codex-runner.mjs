@@ -652,6 +652,7 @@ export async function executeCodexTask(options, jobStore) {
     cwd,
     conversationId = '',
     conversationTitle = '',
+    projectName = '',
     presetId = '',
     model = '',
     reasoningEffort = '',
@@ -662,6 +663,8 @@ export async function executeCodexTask(options, jobStore) {
     skipGitRepoCheck = false,
     skills = [],
     missingSkills = [],
+    rulesMeta = null,
+    enableGeminiFallback = false,
     addDirs = [],
     threadId = '',
     useLast = false,
@@ -729,6 +732,7 @@ export async function executeCodexTask(options, jobStore) {
     worktree,
     addDirs: validatedAddDirs,
     skipGitRepoCheck,
+    enableGeminiFallback,
     threadId,
     useLast,
     reviewMode,
@@ -745,12 +749,14 @@ export async function executeCodexTask(options, jobStore) {
     cwd,
     conversationId,
     conversationTitle,
+    projectName,
     presetId,
     model,
     sandbox: effectiveSandbox,
     worktree: kind === 'exec' ? Boolean(worktree) : false,
     skills: Array.isArray(skills) ? skills : [],
     missingSkills: Array.isArray(missingSkills) ? missingSkills : [],
+    rulesMeta,
     addDirs: validatedAddDirs,
     checkpoint: persistedCheckpoint,
     threadId,
@@ -938,6 +944,7 @@ export function buildCodexArgs(params) {
     worktree,
     addDirs = [],
     skipGitRepoCheck,
+    enableGeminiFallback = false,
     threadId,
     useLast,
     reviewMode,
@@ -956,6 +963,10 @@ export function buildCodexArgs(params) {
     }
     if (safeEffort) {
       args.push('-c', `model_reasoning_effort="${safeEffort}"`);
+    }
+    // 启用规则透传时，通过 Codex 原生回退配置识别项目级 GEMINI.md
+    if (enableGeminiFallback) {
+      args.push('-c', 'project_doc_fallback_filenames=["GEMINI.md"]');
     }
     if (reviewMode === 'base' && baseBranch) {
       args.push('--base', baseBranch);
@@ -988,6 +999,10 @@ export function buildCodexArgs(params) {
   const args = ['exec', '--json', '--sandbox', sandbox, '-C', cwd];
   if (model) args.push('-m', model);
   if (safeEffort) args.push('-c', `model_reasoning_effort="${safeEffort}"`);
+  // 启用规则透传时，通过 Codex 原生回退配置识别项目级 GEMINI.md
+  if (enableGeminiFallback) {
+    args.push('-c', 'project_doc_fallback_filenames=["GEMINI.md"]');
+  }
   if (worktree) args.push('--worktree');
   if (Array.isArray(addDirs)) {
     for (const dir of addDirs) {

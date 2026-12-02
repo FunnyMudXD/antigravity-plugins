@@ -24,7 +24,19 @@ interface PluginConfig {
   defaultTimeoutSec: number;
   defaultCwd: string;
   skipGitRepoCheck: boolean;
+  autoInjectRules?: boolean;
+  excludedRules?: string[];
   presets: Preset[];
+}
+
+interface RulesMeta {
+  inlineRules?: string[];
+  pathRules?: string[];
+  excludedRules?: string[];
+  missingRules?: string[];
+  globalFallbackUsed?: boolean;
+  nativeFallbackEnabled?: boolean;
+  totalInlineBytes?: number;
 }
 
 interface JobEvent {
@@ -49,6 +61,7 @@ interface JobItem {
   sandbox: string;
   worktree: boolean;
   skills?: string[];
+  rulesMeta?: RulesMeta | null;
   checkpoint?: {
     isGitRepo?: boolean;
     headSha?: string;
@@ -161,6 +174,8 @@ const state = {
     defaultTimeoutSec: 300,
     defaultCwd: '',
     skipGitRepoCheck: false,
+    autoInjectRules: true,
+    excludedRulesText: '',
   },
   settingsDirty: false,
   resumeInput: '',
@@ -273,6 +288,8 @@ function syncSettingsForm(cfg: PluginConfig, force = false): void {
     defaultTimeoutSec: cfg.defaultTimeoutSec || 300,
     defaultCwd: cfg.defaultCwd || '',
     skipGitRepoCheck: Boolean(cfg.skipGitRepoCheck),
+    autoInjectRules: cfg.autoInjectRules !== false,
+    excludedRulesText: Array.isArray(cfg.excludedRules) ? cfg.excludedRules.join(', ') : '',
   };
   state.settingsDirty = false;
 }
@@ -1034,6 +1051,11 @@ async function saveSettingsFromDom(): Promise<void> {
     defaultTimeoutSec: Number(f.defaultTimeoutSec) || 300,
     defaultCwd: f.defaultCwd.trim(),
     skipGitRepoCheck: Boolean(f.skipGitRepoCheck),
+    autoInjectRules: Boolean(f.autoInjectRules),
+    excludedRules: f.excludedRulesText
+      .split(/[\r\n,，]+/)
+      .map((item) => item.trim().replace(/\.md$/i, ''))
+      .filter(Boolean),
   };
 
   state.savingConfig = true;
@@ -1157,7 +1179,10 @@ function renderDispatchView(): string {
       <div class="field">
         <label for="in-skill-picker">挂载领域技能（可选，自动注入只读规范与脚本绝对路径）</label>
         <div class="skill-picker-row">
-          <input id="in-skill-picker" type="text" list="codex-skills-list" value="${esc(f.skillInput)}" placeholder="输入或选择技能名，例如 rpx-to-ureport" />
+          <div class="skill-combobox">
+            <input id="in-skill-picker" type="text" autocomplete="off" value="${esc(f.skillInput)}" placeholder="输入或选择技能名，例如 rpx-to-ureport" />
+            <div id="skill-dropdown" class="skill-dropdown hidden" role="listbox"></div>
+          </div>
           <button id="btn-add-skill" type="button" class="btn">添加技能</button>
         </div>
         ${
@@ -1440,6 +1465,8 @@ function renderMonitorView(): string {
             : ''
         }
 
+        ${renderJobRulesBadges(selected.rulesMeta)}
+
         ${
           selected.prompt
             ? `<details id="details-prompt" ${state.promptDetailsOpen ? 'open' : ''} style="margin-bottom:8px;">
@@ -1498,6 +1525,30 @@ function renderMonitorView(): string {
 }
 
 /**
+ * 渲染单次任务生效的约束规则标签行（区分内联规则、路径参考与原生回退）
+ * @param meta 任务规则元数据
+ * @returns HTML 字符串
+ */
+function renderJobRulesBadges(meta?: RulesMeta | null): string {
+  if (!meta) return '';
+  const chips: string[] = [];
+  for (const name of meta.inlineRules || []) {
+    chips.push(`<span class="badge badge-muted" title="全文内联注入">规则: ${esc(name)}</span>`);
+  }
+  for (const name of meta.pathRules || []) {
+    chips.push(`<span class="badge badge-muted" title="超出内联预算，已降级为只读路径">路径规则: ${esc(name)}</span>`);
+  }
+  if (meta.nativeFallbackEnabled) {
+    chips.push(`<span class="badge badge-muted" title="已透传 project_doc_fallback_filenames">原生 GEMINI.md 回退</span>`);
+  }
+  if (meta.globalFallbackUsed) {
+    chips.push(`<span class="badge badge-muted" title="未检测到 ~/.codex/AGENTS.md，已使用全局 GEMINI.md 兜底">全局 GEMINI.md 兜底</span>`);
+  }
+  if (chips.length === 0) return '';
+  return `<div class="skill-chip-row" style="margin-bottom:8px;">${chips.join('')}</div>`;
+}
+
+/**
  * 渲染插件独立配置与环境诊断标签页
  */
 function renderSettingsView(): string {
@@ -1539,6 +1590,12 @@ function renderSettingsView(): string {
       <div class="checkbox-row">
         <label class="checkbox-label"><input id="cfg-worktree" type="checkbox" ${cfg.defaultWorktree ? 'checked' : ''} /> 默认开启 Git Worktree 隔离</label>
         <label class="checkbox-label"><input id="cfg-skip-git" type="checkbox" ${cfg.skipGitRepoCheck ? 'checked' : ''} /> 默认允许非 Git 目录运行</label>
+        <label class="checkbox-label"><input id="cfg-auto-rules" type="checkbox" ${cfg.autoInjectRules ? 'checked' : ''} /> 默认自动透传 Antigravity 约束规则</label>
+      </div>
+
+      <div class="field">
+        <label for="cfg-excluded-rules">排除透传的规则名单（可选，逗号分隔规则名；或在规则 frontmatter 中写 codex: false）</label>
+        <input id="cfg-excluded-rules" type="text" value="${esc(cfg.excludedRulesText)}" placeholder="例如 grill-me-rule, ui-chat-style" />
       </div>
 
       <div class="btn-row">
@@ -1730,10 +1787,6 @@ function render(): void {
     .map((m) => `<option value="${esc(m)}"></option>`)
     .join('');
 
-  const skillsDatalist = (state.availableSkills || [])
-    .map((s) => `<option value="${esc(s.name)}">${esc(s.description)}</option>`)
-    .join('');
-
   root.innerHTML = `
     <div class="app-shell">
       <header class="topbar">
@@ -1760,7 +1813,6 @@ function render(): void {
       ${renderStatusStrip()}
       <main>${contentHtml}</main>
       <datalist id="codex-models-list">${modelsDatalist}</datalist>
-      <datalist id="codex-skills-list">${skillsDatalist}</datalist>
       ${state.toast ? `<div class="toast">${esc(state.toast)}</div>` : ''}
     </div>
   `;
@@ -1838,11 +1890,106 @@ function bindEvents(): void {
   bindCheckbox('in-skip-git', (c) => (state.dispatchForm.skipGitRepoCheck = c));
 
   const skillInputEl = document.getElementById('in-skill-picker') as HTMLInputElement | null;
-  if (skillInputEl) {
+  const skillDropdownEl = document.getElementById('skill-dropdown') as HTMLDivElement | null;
+  if (skillInputEl && skillDropdownEl) {
+    let activeIdx = -1;
+    let currentFiltered: SkillSummary[] = [];
+
+    /**
+     * 局部渲染受控技能下拉列表，严格贴合输入框宽度避免原生 datalist 撑破侧边栏
+     */
+    const updateSkillDropdown = (show: boolean) => {
+      if (!show) {
+        skillDropdownEl.classList.add('hidden');
+        activeIdx = -1;
+        return;
+      }
+
+      const keyword = skillInputEl.value.trim().replace(/^[/\$]+/, '').toLowerCase();
+      const selectedSet = new Set(state.dispatchForm.skills.map((s) => s.toLowerCase()));
+      currentFiltered = (state.availableSkills || [])
+        .filter((s) => !selectedSet.has(s.name.toLowerCase()))
+        .filter((s) => {
+          if (!keyword) return true;
+          return (
+            s.name.toLowerCase().includes(keyword) ||
+            (s.description || '').toLowerCase().includes(keyword)
+          );
+        })
+        .slice(0, 40);
+
+      // 若输入框下方空间不足 230px，自动向上弹出避免被视口底部裁切
+      const rect = skillInputEl.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      skillDropdownEl.classList.toggle('open-up', spaceBelow < 230 && rect.top > spaceBelow);
+
+      if (currentFiltered.length === 0) {
+        skillDropdownEl.innerHTML = `<div class="skill-dropdown-empty">${
+          keyword ? '无匹配技能，可直接点击「添加技能」手动录入' : '暂无更多可选技能'
+        }</div>`;
+      } else {
+        if (activeIdx >= currentFiltered.length) activeIdx = 0;
+        skillDropdownEl.innerHTML = currentFiltered
+          .map(
+            (s, idx) => `
+            <button type="button" class="skill-option ${idx === activeIdx ? 'active' : ''}" data-skill-pick="${esc(s.name)}" title="${esc(s.description || s.name)}">
+              <span class="skill-option-head">
+                <span class="skill-option-name">${esc(s.name)}</span>
+                <span class="skill-option-scope">${s.scope === 'project' ? '项目' : '全局'}</span>
+              </span>
+              ${s.description ? `<span class="skill-option-desc">${esc(s.description)}</span>` : ''}
+            </button>`,
+          )
+          .join('');
+      }
+      skillDropdownEl.classList.remove('hidden');
+    };
+
+    // 使用 mousedown 抢在 blur 关闭面板前选中技能
+    skillDropdownEl.onmousedown = (ev) => {
+      const target = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-skill-pick]');
+      if (!target) return;
+      ev.preventDefault();
+      const picked = target.dataset.skillPick || '';
+      if (picked) {
+        addSkillToForm(picked);
+      }
+    };
+
+    skillInputEl.onfocus = () => updateSkillDropdown(true);
+    skillInputEl.oninput = () => {
+      state.dispatchForm.skillInput = skillInputEl.value;
+      activeIdx = 0;
+      updateSkillDropdown(true);
+    };
+    skillInputEl.onblur = () => {
+      updateSkillDropdown(false);
+    };
     skillInputEl.onkeydown = (ev) => {
-      if (ev.key === 'Enter') {
+      if (ev.key === 'ArrowDown') {
         ev.preventDefault();
-        addSkillToForm(skillInputEl.value);
+        if (skillDropdownEl.classList.contains('hidden')) {
+          activeIdx = 0;
+          updateSkillDropdown(true);
+        } else if (currentFiltered.length > 0) {
+          activeIdx = (activeIdx + 1) % currentFiltered.length;
+          updateSkillDropdown(true);
+        }
+      } else if (ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        if (currentFiltered.length > 0) {
+          activeIdx = (activeIdx - 1 + currentFiltered.length) % currentFiltered.length;
+          updateSkillDropdown(true);
+        }
+      } else if (ev.key === 'Escape') {
+        updateSkillDropdown(false);
+      } else if (ev.key === 'Enter') {
+        ev.preventDefault();
+        if (!skillDropdownEl.classList.contains('hidden') && activeIdx >= 0 && currentFiltered[activeIdx]) {
+          addSkillToForm(currentFiltered[activeIdx].name);
+        } else {
+          addSkillToForm(skillInputEl.value);
+        }
       }
     };
   }
@@ -1958,6 +2105,14 @@ function bindEvents(): void {
   });
   bindCheckbox('cfg-skip-git', (c) => {
     state.settingsForm.skipGitRepoCheck = c;
+    state.settingsDirty = true;
+  });
+  bindCheckbox('cfg-auto-rules', (c) => {
+    state.settingsForm.autoInjectRules = c;
+    state.settingsDirty = true;
+  });
+  bindInput('cfg-excluded-rules', (v) => {
+    state.settingsForm.excludedRulesText = v;
     state.settingsDirty = true;
   });
 

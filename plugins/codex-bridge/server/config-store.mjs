@@ -66,6 +66,8 @@ export function createDefaultConfig() {
     defaultTimeoutSec: 300,
     defaultCwd: '',
     skipGitRepoCheck: false,
+    autoInjectRules: true,
+    excludedRules: [],
     presets: structuredClone(DEFAULT_PRESETS),
   };
 }
@@ -162,6 +164,21 @@ export class ConfigStore {
     merged.defaultTimeoutSec = clampTimeout(merged.defaultTimeoutSec, base.defaultTimeoutSec);
     merged.defaultCwd = String(merged.defaultCwd || '').trim();
     merged.skipGitRepoCheck = Boolean(merged.skipGitRepoCheck);
+    // 默认开启 Antigravity 约束规则自动透传，仅在显式配置为 false 时关闭
+    merged.autoInjectRules = merged.autoInjectRules !== undefined ? Boolean(merged.autoInjectRules) : true;
+    // 清洗排除规则名单（兼容数组或逗号/换行分隔字符串，去重保序）
+    const rawExcluded = Array.isArray(merged.excludedRules)
+      ? merged.excludedRules
+      : typeof merged.excludedRules === 'string'
+        ? merged.excludedRules.split(/[\r\n,，]+/)
+        : [];
+    merged.excludedRules = Array.from(
+      new Set(
+        rawExcluded
+          .map((item) => String(item || '').trim().replace(/\.md$/i, ''))
+          .filter(Boolean),
+      ),
+    );
 
     if (Array.isArray(merged.presets) && merged.presets.length > 0) {
       merged.presets = merged.presets.map((item, idx) => sanitizePreset(item, idx));
