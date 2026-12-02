@@ -11,10 +11,13 @@ import { SidecarApp, Response } from 'sidecar_sdk';
 import {
   applyTarget,
   buildMasterBundle,
+  checkTargetSyncAllowed,
   getAllowedRootsForSettings,
+  getTargetCategory,
   inspectTarget,
   loadSettings,
   loadTargetsRegistry,
+  resolveSyncCategories,
   rollbackTarget,
   saveSettings,
   saveTargetsRegistry,
@@ -29,6 +32,7 @@ import {
   resolveUserPath,
   rollbackFromBackup,
 } from './lib/path-guard.mjs';
+import { verifyAllMcpServers, verifyMcpServer } from './lib/mcp-validator.mjs';
 import { scanHooks, scanMcp, scanRules, scanSkills, serializeRuleMarkdown } from './lib/scanner.mjs';
 import { HOOK_TEMPLATES, MCP_TEMPLATES, RULE_TEMPLATES } from './lib/templates.mjs';
 
@@ -75,11 +79,13 @@ app.api('/api/overview', safeHandler(async () => {
   const skills = scanSkills(settings.masterDir, settings.activeWorkspace);
   const masterBundle = buildMasterBundle(settings.masterDir);
   const inspectedTargets = targets.map((t) => inspectTarget(t, masterBundle));
+  const syncCategories = resolveSyncCategories(settings, targets);
 
   return {
     ok: true,
     settings: {
       ...settings,
+      syncCategories,
       defaultConfigDir: getConfigDir(),
       dataDir: getDataDir(),
     },
@@ -100,8 +106,16 @@ app.api('/api/settings', safeHandler((data) => {
   const next = saveSettings({
     masterDir: data.masterDir,
     activeWorkspace: data.activeWorkspace,
+    syncCategories: data.syncCategories,
   });
-  return { ok: true, settings: next };
+  const targets = loadTargetsRegistry();
+  return {
+    ok: true,
+    settings: {
+      ...next,
+      syncCategories: resolveSyncCategories(next, targets),
+    },
+  };
 }));
 
 app.api('/api/rules/save', safeHandler((data) => {
@@ -240,6 +254,69 @@ app.api('/api/mcp/refresh', safeHandler(async (data) => {
   return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error };
 }));
 
+/**
+ * 解析目标 MCP 服务配置：支持直接校验前端编辑中的草稿，或按 scope+name 从配置中读取
+ * @param {object} data 请求体参数
+ * @returns {object} 待校验的 MCP 条目
+ */
+function resolveMcpTargetForVerify(data) {
+  if (data.draft && typeof data.draft === 'object') {
+    return data.draft;
+  }
+  const { settings } = getContext();
+  const scope = data.scope === 'workspace' && settings.activeWorkspace ? 'workspace' : 'master';
+  const name = String(data.name || '').trim();
+  if (!name) {
+    throw new Error('缺少 MCP Server 名称');
+  }
+  const scanned = scanMcp(settings.masterDir, settings.activeWorkspace);
+  const found = scanned.items.find((item) => item.scope === scope && item.name === name);
+  if (!found) {
+    throw new Error(`未在 ${scope} 配置中找到 MCP 服务：${name}`);
+  }
+  return found;
+}
+
+// 单个 MCP 服务使用校验（静态检查 + 握手 + 工具枚举）
+app.api('/api/mcp/verify', safeHandler(async (data) => {
+  const target = resolveMcpTargetForVerify(data);
+  const result = await verifyMcpServer(target, { timeoutMs: data.timeoutMs });
+  return { ok: true, result };
+}));
+
+// 批量校验全部已配置 MCP 服务
+app.api('/api/mcp/verify-all', safeHandler(async (data) => {
+  const { settings } = getContext();
+  const scanned = scanMcp(settings.masterDir, settings.activeWorkspace);
+  const results = await verifyAllMcpServers(scanned.items, {
+    timeoutMs: data.timeoutMs,
+    includeDisabled: Boolean(data.includeDisabled),
+  });
+  return { ok: true, results };
+}));
+
+// 在真实 MCP 会话中执行指定工具试调用（tools/call）
+app.api('/api/mcp/call-tool', safeHandler(async (data) => {
+  const toolName = String(data.toolName || '').trim();
+  if (!toolName) {
+    throw new Error('缺少要试调用的工具名称 (toolName)');
+  }
+  const args = data.arguments && typeof data.arguments === 'object' && !Array.isArray(data.arguments)
+    ? data.arguments
+    : {};
+  const target = resolveMcpTargetForVerify(data);
+  const result = await verifyMcpServer(target, {
+    timeoutMs: data.timeoutMs,
+    toolCall: { name: toolName, arguments: args },
+  });
+  return {
+    ok: result.ok && Boolean(result.toolCallResult?.ok),
+    result,
+    toolCallResult: result.toolCallResult,
+    error: result.toolCallResult?.error || result.error || null,
+  };
+}));
+
 app.api('/api/hooks/save', safeHandler((data) => {
   const { settings, allowedRoots } = getContext();
   const scope = data.scope === 'workspace' && settings.activeWorkspace ? 'workspace' : 'master';
@@ -326,11 +403,22 @@ app.api('/api/targets/preview', safeHandler((data) => {
 app.api('/api/targets/sync', safeHandler((data) => {
   const { settings, targets, allowedRoots } = getContext();
   const masterBundle = buildMasterBundle(settings.masterDir);
+  const syncCategories = resolveSyncCategories(settings, targets);
+
+  // 支持按显式 ids 或按分类过滤，且始终受分类同步开关约束
   const selected = data.ids && Array.isArray(data.ids)
     ? targets.filter((t) => data.ids.includes(t.id))
-    : targets.filter((t) => t.enabled);
+    : targets.filter((t) => (
+      t.enabled
+      && checkTargetSyncAllowed(t, syncCategories).allowed
+      && (!data.category || getTargetCategory(t) === data.category)
+    ));
 
   const results = selected.map((t) => {
+    const guard = checkTargetSyncAllowed(t, syncCategories);
+    if (!guard.allowed) {
+      return { ok: false, id: t.id, blockedByCategory: true, error: guard.error };
+    }
     try {
       return applyTarget(t, masterBundle, allowedRoots, { dryRun: false });
     } catch (err) {

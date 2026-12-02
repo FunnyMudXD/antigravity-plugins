@@ -5,9 +5,15 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   applyTarget,
+  buildDefaultTargets,
   buildMasterBundle,
+  checkTargetSyncAllowed,
+  getTargetCategory,
   inspectTarget,
+  loadSettings,
+  resolveSyncCategories,
   rollbackTarget,
+  saveSettings,
 } from '../sidecars/manager_ui/lib/linker.mjs';
 
 test('linker handles dryRun, partial JSON/TOML merge, hardlink, junction, and rollback', () => {
@@ -121,7 +127,52 @@ test('linker handles dryRun, partial JSON/TOML merge, hardlink, junction, and ro
     const jRes = applyTarget(juncTarget, bundle, allowedRoots);
     assert.equal(jRes.ok, true);
     assert.equal(jRes.inspected.status, 'linked');
+    assert.equal(jRes.inspected.category, 'skills');
     assert.equal(existsSync(join(juncPath, 'demo-skill')), true);
+  } finally {
+    process.env.AGY_CM_HOME_DIR = prevHome;
+    process.env.AGY_CM_CONFIG_DIR = prevCfg;
+    process.env.AGY_CM_DATA_DIR = prevData;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('sync categories mapping, auto-derivation, persistence, and sync guard', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cm-cat-'));
+  const prevHome = process.env.AGY_CM_HOME_DIR;
+  const prevCfg = process.env.AGY_CM_CONFIG_DIR;
+  const prevData = process.env.AGY_CM_DATA_DIR;
+
+  process.env.AGY_CM_HOME_DIR = root;
+  process.env.AGY_CM_CONFIG_DIR = join(root, '.gemini', 'config');
+  process.env.AGY_CM_DATA_DIR = join(root, 'data');
+
+  try {
+    // 1. 验证四类 kind 映射到三个子 Tab 分类
+    assert.equal(getTargetCategory({ kind: 'rules' }), 'rules');
+    assert.equal(getTargetCategory({ kind: 'rules_dir' }), 'rules');
+    assert.equal(getTargetCategory({ kind: 'mcp' }), 'mcp');
+    assert.equal(getTargetCategory({ kind: 'skills_dir' }), 'skills');
+
+    // 2. 未显式配置时，按默认目标启用状态自动推导（规则/MCP 开，技能关）
+    const defaults = buildDefaultTargets();
+    const initialSettings = loadSettings();
+    const derived = resolveSyncCategories(initialSettings, defaults);
+    assert.deepEqual(derived, { rules: true, mcp: true, skills: false });
+
+    // 3. 持久化增量更新部分分类开关后，显式值优先、未配置项仍自动推导
+    saveSettings({ syncCategories: { rules: false, skills: true } });
+    const reloaded = loadSettings();
+    const afterSave = resolveSyncCategories(reloaded, defaults);
+    assert.deepEqual(afterSave, { rules: false, mcp: true, skills: true });
+
+    // 4. 分类同步拦截校验
+    const ruleGuard = checkTargetSyncAllowed({ id: 'r1', kind: 'rules' }, afterSave);
+    assert.equal(ruleGuard.allowed, false);
+    assert.match(ruleGuard.error, /规则/);
+
+    const mcpGuard = checkTargetSyncAllowed({ id: 'm1', kind: 'mcp' }, afterSave);
+    assert.equal(mcpGuard.allowed, true);
   } finally {
     process.env.AGY_CM_HOME_DIR = prevHome;
     process.env.AGY_CM_CONFIG_DIR = prevCfg;

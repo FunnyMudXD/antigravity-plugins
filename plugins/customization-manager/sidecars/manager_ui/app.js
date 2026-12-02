@@ -1,10 +1,73 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
+  /** 跨端同步二级子 Tab 元信息与默认新建类型 */
+  const SYNC_CAT_META = {
+    rules: { label: '规则', defaultKind: 'rules' },
+    mcp: { label: 'MCP', defaultKind: 'mcp' },
+    skills: { label: '技能', defaultKind: 'skills_dir' },
+  };
+  const SYNC_SUBTAB_STORAGE_KEY = 'agy_cm_sync_subtab';
+
+  /**
+   * 从本地存储读取上次选中的跨端同步子 Tab，无效值回退为 rules
+   * @returns {'rules'|'mcp'|'skills'} 选中的分类标识
+   */
+  function loadSavedSyncCat() {
+    try {
+      const saved = window.localStorage?.getItem(SYNC_SUBTAB_STORAGE_KEY);
+      if (saved && SYNC_CAT_META[saved]) return saved;
+    } catch {
+      // 忽略本地存储不可用异常
+    }
+    return 'rules';
+  }
+
+  /**
+   * 持久化当前选中的跨端同步子 Tab
+   * @param {'rules'|'mcp'|'skills'} cat 分类标识
+   */
+  function saveSyncCat(cat) {
+    try {
+      window.localStorage?.setItem(SYNC_SUBTAB_STORAGE_KEY, cat);
+    } catch {
+      // 忽略本地存储不可用异常
+    }
+  }
+
+  /**
+   * 获取目标所属的跨端同步分类
+   * @param {object} target 同步目标对象
+   * @returns {'rules'|'mcp'|'skills'} 分类标识
+   */
+  function getTargetCategory(target) {
+    if (target?.category && SYNC_CAT_META[target.category]) return target.category;
+    if (target?.kind === 'mcp') return 'mcp';
+    if (target?.kind === 'skills_dir') return 'skills';
+    return 'rules';
+  }
+
+  /**
+   * 获取当前解析后的三类同步开关状态
+   * @returns {{ rules: boolean, mcp: boolean, skills: boolean }} 分类开关状态
+   */
+  function getSyncCategories() {
+    const raw = state.overview?.settings?.syncCategories || {};
+    return {
+      rules: raw.rules !== false,
+      mcp: raw.mcp !== false,
+      skills: raw.skills !== false,
+    };
+  }
+
   const state = {
     activeTab: 'rules',
+    activeSyncCat: loadSavedSyncCat(),
     overview: null,
     inventory: null,
+    mcpVerify: {},
+    mcpVerifyPending: {},
+    mcpVerifyAllPending: false,
     toastTimer: null,
   };
 
@@ -132,10 +195,15 @@
 
     $('badge-rules').textContent = String(ov.rules.items.length);
     $('badge-mcp').textContent = String(ov.mcp.items.length);
-    const drifted = ov.targets.filter(
+    const syncCategories = getSyncCategories();
+    // 顶部徽章仅统计已开启分类下的待同步或已启用目标，避免外部托管分类干扰视线
+    const activeCatTargets = ov.targets.filter((t) => syncCategories[getTargetCategory(t)]);
+    const drifted = activeCatTargets.filter(
       (t) => t.enabled && !t.isMasterSelf && (t.status === 'drifted' || t.status === 'missing' || t.status === 'broken_link'),
     ).length;
-    $('badge-clients').textContent = drifted > 0 ? `${drifted} 待同步` : String(ov.targets.filter((t) => t.enabled).length);
+    $('badge-clients').textContent = drifted > 0
+      ? `${drifted} 待同步`
+      : String(activeCatTargets.filter((t) => t.enabled).length);
 
     const ruleTplSel = $('select-rule-template');
     ruleTplSel.innerHTML = '<option value="">套用预设模板…</option>' +
@@ -347,8 +415,330 @@
   }
 
   // ---------- MCP TAB ----------
+  /**
+   * 渲染单个 MCP 服务卡片上的使用校验状态徽章
+   * @param {object} m MCP 服务对象
+   * @returns {string} HTML 徽章片段
+   */
+  function mcpVerifyPillHtml(m) {
+    if (state.mcpVerifyPending[m.id]) {
+      return '<span class="pill accent">校验中…</span>';
+    }
+    const v = state.mcpVerify[m.id];
+    if (!v) return '';
+    if (v.status === 'ok') {
+      return `<span class="pill good">可用 · ${v.toolCount} 个工具 (${v.latencyMs}ms)</span>`;
+    }
+    if (v.status === 'warn') {
+      return `<span class="pill warn">可连接 · ${v.toolCount} 个工具 (${v.latencyMs}ms)</span>`;
+    }
+    if (v.status === 'disabled') {
+      return '<span class="pill">已停用（未连接）</span>';
+    }
+    return `<span class="pill bad">校验失败 (${v.latencyMs}ms)</span>`;
+  }
+
+  /**
+   * 根据工具 inputSchema 生成参数 JSON 示例骨架，便于直接试调用
+   * @param {object} schema JSON Schema 对象
+   * @returns {object} 参数示例对象
+   */
+  function buildToolArgsSkeleton(schema = {}) {
+    const props = schema && typeof schema.properties === 'object' ? schema.properties : {};
+    const required = new Set(Array.isArray(schema?.required) ? schema.required : []);
+    const out = {};
+    for (const [key, def] of Object.entries(props)) {
+      if (!def || typeof def !== 'object') continue;
+      if (def.default !== undefined) {
+        out[key] = def.default;
+      } else if (Array.isArray(def.enum) && def.enum.length > 0) {
+        out[key] = def.enum[0];
+      } else if (required.has(key)) {
+        if (def.type === 'number' || def.type === 'integer') out[key] = 0;
+        else if (def.type === 'boolean') out[key] = false;
+        else if (def.type === 'array') out[key] = [];
+        else if (def.type === 'object') out[key] = {};
+        else out[key] = '';
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 格式化 MCP tools/call 返回内容文本
+   * @param {object} callResult 工具调用结果对象
+   * @returns {string} 可展示的结果文本
+   */
+  function formatToolCallOutput(callResult) {
+    if (!callResult) return '';
+    if (Array.isArray(callResult.content) && callResult.content.length > 0) {
+      return callResult.content
+        .map((block) => {
+          if (block?.type === 'text') return String(block.text ?? '');
+          return JSON.stringify(block, null, 2);
+        })
+        .join('\n\n');
+    }
+    if (callResult.raw) {
+      return JSON.stringify(callResult.raw, null, 2);
+    }
+    return callResult.error || '无返回内容';
+  }
+
+  /**
+   * 调用后端校验单个 MCP 服务并更新缓存状态
+   * @param {object} item MCP 服务条目或草稿配置
+   * @param {{ isDraft?: boolean }} options 校验选项
+   * @returns {Promise<object>} 校验结果
+   */
+  async function verifySingleMcp(item, options = {}) {
+    if (!options.isDraft && item?.id) {
+      state.mcpVerifyPending[item.id] = true;
+      renderMcp();
+    }
+    try {
+      const payload = options.isDraft
+        ? { draft: item }
+        : { scope: item.scope, name: item.name };
+      const res = await apiPost('/api/mcp/verify', payload);
+      if (!res.ok) {
+        throw new Error(res.error || '校验请求失败');
+      }
+      if (!options.isDraft && item?.id) {
+        state.mcpVerify[item.id] = res.result;
+      }
+      return res.result;
+    } finally {
+      if (!options.isDraft && item?.id) {
+        delete state.mcpVerifyPending[item.id];
+        renderMcp();
+      }
+    }
+  }
+
+  /**
+   * 渲染 MCP 使用校验弹窗内容（静态检查、握手信息、工具列表与在线试调用）
+   * @param {object} item MCP 服务配置项
+   * @param {object | null} initialResult 已有校验结果，为空时自动发起校验
+   */
+  function openMcpVerifyModal(item, initialResult = null) {
+    /**
+     * 渲染校验结果区域与工具列表交互
+     * @param {object | null} result 校验结果对象
+     * @param {boolean} loading 是否正在校验
+     * @param {string} loadError 请求本身异常信息
+     */
+    const renderBody = (result, loading = false, loadError = '') => {
+      if (loading) {
+        return `
+          <div class="verify-summary">
+            <div style="font-weight:600">正在校验 <span class="mono">${esc(item.name)}</span>…</div>
+            <div class="muted" style="font-size:11px">正在检查本地命令 / 端点格式并尝试执行 MCP 协议握手（initialize + tools/list）…</div>
+          </div>`;
+      }
+      if (loadError) {
+        return `<div class="verify-check-item error">校验请求失败：${esc(loadError)}</div>`;
+      }
+      if (!result) {
+        return '<div class="empty-box">暂无校验结果。</div>';
+      }
+
+      const statusLabel = result.status === 'ok'
+        ? '校验通过'
+        : result.status === 'warn'
+          ? '可连接（有提示）'
+          : result.status === 'disabled'
+            ? '已停用'
+            : '校验失败';
+      const statusTone = result.status === 'ok'
+        ? 'good'
+        : result.status === 'warn'
+          ? 'warn'
+          : result.status === 'disabled'
+            ? ''
+            : 'bad';
+      const serverTitle = result.serverInfo?.name
+        ? `${result.serverInfo.name}${result.serverInfo.version ? ` v${result.serverInfo.version}` : ''}`
+        : '未提供 serverInfo';
+
+      const checksHtml = (result.staticCheck?.checks || []).map((c) => {
+        const icon = c.level === 'error' ? '✕' : c.level === 'warn' ? '!' : '✓';
+        const cls = c.level === 'error' ? 'error' : c.level === 'warn' ? 'warn' : '';
+        return `<div class="verify-check-item ${cls}"><strong>[${icon}]</strong><span>${esc(c.message)}</span></div>`;
+      }).join('');
+
+      const diagHtml = (result.error || result.stderr)
+        ? `
+          <div class="field">
+            <label>错误与诊断日志</label>
+            ${result.error ? `<div class="verify-check-item error" style="margin-bottom:6px">${esc(result.error)}</div>` : ''}
+            ${result.stderr ? `<pre class="verify-log">${esc(result.stderr)}</pre>` : ''}
+          </div>`
+        : '';
+
+      const tools = result.tools || [];
+      const toolsSectionHtml = result.ok
+        ? `
+          <div class="section-head" style="margin: 8px 0 6px;">
+            <span class="section-title">发现的 MCP 工具 (${tools.length})</span>
+            ${tools.length > 4 ? '<input id="input-verify-tool-filter" class="input" style="max-width:190px;padding:3px 7px;font-size:11px" type="text" placeholder="筛选工具名/描述…">' : ''}
+          </div>
+          ${tools.length === 0
+            ? '<div class="empty-box">握手成功，但该服务未返回任何工具（tools/list 为空）。</div>'
+            : `
+              <div class="cat-notice" style="margin-bottom:8px">提示：点击「试调用」将真实向该 MCP 发送 tools/call 请求，请确认参数安全。</div>
+              <div id="verify-tools-container" class="verify-tools-list">
+                ${tools.map((t, idx) => {
+                  const props = t.inputSchema?.properties || {};
+                  const reqSet = new Set(Array.isArray(t.inputSchema?.required) ? t.inputSchema.required : []);
+                  const paramPills = Object.entries(props).map(([pk, pv]) => {
+                    const mark = reqSet.has(pk) ? '*' : '';
+                    const typ = pv?.type || 'any';
+                    return `<span class="pill mono">${esc(pk)}${mark}: ${esc(typ)}</span>`;
+                  }).join('');
+                  const skeletonJson = JSON.stringify(buildToolArgsSkeleton(t.inputSchema), null, 2);
+                  return `
+                    <div class="verify-tool-card" data-tool-search="${esc(`${t.name} ${t.description || ''}`.toLowerCase())}">
+                      <div class="verify-tool-head">
+                        <div class="card-title mono" style="font-size:12px">${esc(t.name)}</div>
+                        <button class="btn btn-xs btn-toggle-tool-call" data-idx="${idx}" type="button">试调用</button>
+                      </div>
+                      ${t.description ? `<div class="muted" style="font-size:11px">${esc(t.description)}</div>` : ''}
+                      ${paramPills ? `<div class="badges">${paramPills}</div>` : '<div class="muted" style="font-size:11px">无声明参数</div>'}
+                      <div id="tool-call-panel-${idx}" class="verify-tool-call-box hidden">
+                        <label style="font-size:11px;color:var(--text-muted)">调用参数 (JSON)</label>
+                        <textarea id="tool-call-args-${idx}" class="textarea" style="min-height:76px;font-size:11px">${esc(skeletonJson)}</textarea>
+                        <div class="toolbar">
+                          <button class="btn btn-xs btn-primary btn-run-tool-call" data-idx="${idx}" data-tool="${esc(t.name)}" type="button">执行校验 (tools/call)</button>
+                        </div>
+                        <div id="tool-call-output-${idx}" class="hidden"></div>
+                      </div>
+                    </div>`;
+                }).join('')}
+              </div>`}`
+        : '';
+
+      return `
+        <div class="verify-summary">
+          <div class="card-head">
+            <div>
+              <div class="card-title mono">${esc(item.name)}</div>
+              <div class="muted" style="font-size:11px">服务端：${esc(serverTitle)}</div>
+            </div>
+            <div class="badges">
+              <span class="pill ${statusTone}">${statusLabel}</span>
+              <span class="pill accent">${item.transport === 'stdio' ? 'Stdio' : 'HTTP'}</span>
+              <span class="pill mono">${result.latencyMs}ms</span>
+            </div>
+          </div>
+          ${result.protocolVersion ? `<div class="muted" style="font-size:11px">协议版本：<code class="mono">${esc(result.protocolVersion)}</code></div>` : ''}
+        </div>
+        ${checksHtml ? `<div class="verify-checks">${checksHtml}</div>` : ''}
+        ${diagHtml}
+        ${toolsSectionHtml}
+      `;
+    };
+
+    const bindInteractions = () => {
+      const filterInput = $('input-verify-tool-filter');
+      if (filterInput) {
+        filterInput.addEventListener('input', () => {
+          const kw = filterInput.value.trim().toLowerCase();
+          document.querySelectorAll('#verify-tools-container .verify-tool-card').forEach((card) => {
+            const hay = card.dataset.toolSearch || '';
+            card.classList.toggle('hidden', Boolean(kw) && !hay.includes(kw));
+          });
+        });
+      }
+
+      document.querySelectorAll('.btn-toggle-tool-call').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const panel = $(`tool-call-panel-${btn.dataset.idx}`);
+          if (panel) panel.classList.toggle('hidden');
+        });
+      });
+
+      document.querySelectorAll('.btn-run-tool-call').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const idx = btn.dataset.idx;
+          const toolName = btn.dataset.tool;
+          const argsRaw = $(`tool-call-args-${idx}`)?.value || '{}';
+          const outEl = $(`tool-call-output-${idx}`);
+
+          let parsedArgs = {};
+          try {
+            parsedArgs = argsRaw.trim() ? JSON.parse(argsRaw) : {};
+            if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
+              throw new Error('参数必须是 JSON 对象');
+            }
+          } catch (err) {
+            showToast(`参数 JSON 解析失败：${err.message}`, 'err');
+            return;
+          }
+
+          btn.disabled = true;
+          btn.textContent = '执行中…';
+          outEl.classList.remove('hidden');
+          outEl.innerHTML = '<div class="muted" style="font-size:11px">正在建立会话并执行 tools/call…</div>';
+
+          try {
+            const res = await apiPost('/api/mcp/call-tool', {
+              scope: item.scope,
+              name: item.name,
+              toolName,
+              arguments: parsedArgs,
+            });
+            const callRes = res.toolCallResult;
+            const ok = Boolean(res.ok && callRes?.ok);
+            const pill = ok
+              ? `<span class="pill good">调用成功 (${callRes?.latencyMs ?? 0}ms)</span>`
+              : `<span class="pill bad">调用失败 (${callRes?.latencyMs ?? 0}ms)</span>`;
+            const outputText = callRes ? formatToolCallOutput(callRes) : (res.error || '调用失败');
+            outEl.innerHTML = `
+              <div class="badges" style="margin-bottom:4px">${pill}</div>
+              <pre class="verify-log" style="margin-bottom:0">${esc(outputText)}</pre>
+            `;
+          } catch (err) {
+            outEl.innerHTML = `<div class="verify-check-item error">${esc(err.message || '试调用异常')}</div>`;
+          } finally {
+            btn.disabled = false;
+            btn.textContent = '执行校验 (tools/call)';
+          }
+        });
+      });
+    };
+
+    const runAndRender = async () => {
+      $('modal-body').innerHTML = renderBody(null, true);
+      try {
+        const result = await verifySingleMcp(item);
+        $('modal-body').innerHTML = renderBody(result, false);
+        bindInteractions();
+      } catch (err) {
+        $('modal-body').innerHTML = renderBody(null, false, err.message || '校验失败');
+      }
+    };
+
+    openModal(`MCP 使用校验: ${item.name}`, renderBody(initialResult, !initialResult), [
+      { label: '关闭', className: 'btn', onClick: closeModal },
+      { label: '重新校验', className: 'btn btn-primary', onClick: runAndRender },
+    ]);
+
+    if (initialResult) {
+      bindInteractions();
+    } else {
+      runAndRender();
+    }
+  }
+
   function renderMcp() {
     const { items } = state.overview.mcp;
+    const btnVerifyAll = $('btn-mcp-verify-all');
+    if (btnVerifyAll) {
+      btnVerifyAll.disabled = state.mcpVerifyAllPending || items.length === 0;
+      btnVerifyAll.textContent = state.mcpVerifyAllPending ? '校验中…' : '一键校验';
+    }
+
     const container = $('mcp-list');
     if (!items.length) {
       container.innerHTML = '<div class="empty-box">暂无 MCP 服务配置，点击「+ 添加 MCP」或选择示例模板。</div>';
@@ -364,6 +754,11 @@
         : (m.warnings || []).includes('missing_endpoint')
           ? '<span class="pill warn">缺少端点配置</span>'
           : '';
+      const verifyResult = state.mcpVerify[m.id];
+      const verifyErrLine = verifyResult?.status === 'fail' && verifyResult?.error
+        ? `<div class="muted" style="font-size:11px;color:var(--bad)">校验异常：${esc(verifyResult.error)}</div>`
+        : '';
+      const verifyBadgeHtml = mcpVerifyPillHtml(m);
       return `
         <article class="card">
           <div class="card-head">
@@ -374,16 +769,25 @@
             <div class="badges">
               <span class="pill">${m.scope === 'workspace' ? '工作区' : '全局主源'}</span>
               <span class="pill accent">${m.transport === 'stdio' ? 'Stdio' : 'HTTP'}</span>
+              ${m.disabled ? '<span class="pill warn">已停用</span>' : ''}
             </div>
           </div>
-          ${warnHtml ? `<div class="badges">${warnHtml}</div>` : ''}
+          ${(warnHtml || verifyBadgeHtml) ? `<div class="badges">${warnHtml}${verifyBadgeHtml}</div>` : ''}
+          ${verifyErrLine}
           <div class="card-actions">
+            <button class="btn btn-xs btn-primary btn-verify-mcp" data-id="${esc(m.id)}" type="button" ${state.mcpVerifyPending[m.id] ? 'disabled' : ''}>使用校验</button>
             <button class="btn btn-xs btn-edit-mcp" data-id="${esc(m.id)}" type="button">编辑</button>
-            <button class="btn btn-xs btn-danger btn-del-mcp" data-scope="${esc(m.scope)}" data-name="${esc(m.name)}" type="button">删除</button>
+            <button class="btn btn-xs btn-danger btn-del-mcp" data-scope="${esc(m.scope)}" data-name="${esc(m.name)}" data-id="${esc(m.id)}" type="button">删除</button>
           </div>
         </article>`;
     }).join('');
 
+    container.querySelectorAll('.btn-verify-mcp').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const item = items.find((x) => x.id === btn.dataset.id);
+        if (item) openMcpVerifyModal(item, state.mcpVerify[item.id] || null);
+      });
+    });
     container.querySelectorAll('.btn-edit-mcp').forEach((btn) => {
       btn.addEventListener('click', () => {
         const item = items.find((x) => x.id === btn.dataset.id);
@@ -394,6 +798,7 @@
       btn.addEventListener('click', async () => {
         const res = await apiPost('/api/mcp/delete', { scope: btn.dataset.scope, name: btn.dataset.name });
         if (res.ok) {
+          delete state.mcpVerify[btn.dataset.id];
           showToast(`已移除 MCP: ${btn.dataset.name}`);
           refreshAll();
         } else {
@@ -490,30 +895,74 @@
           <textarea id="f-mcp-headers" class="textarea" style="min-height:70px">${esc(kvToLines(data.headers))}</textarea>
         </div>
       </div>
+      <div class="field">
+        <label class="toggle-switch">
+          <input id="f-mcp-disabled" type="checkbox" ${data.disabled ? 'checked' : ''}>
+          <span>暂不启用该服务 (disabled)</span>
+        </label>
+      </div>
+      <div id="mcp-editor-verify-box" class="inline-verify-box hidden"></div>
     `;
+
+    /**
+     * 收集当前 MCP 编辑表单内容用于保存或保存前校验
+     * @returns {object} MCP 配置请求载荷
+     */
+    const collectMcpPayload = () => ({
+      scope: isNew ? ($('f-mcp-scope')?.value || 'master') : data.scope,
+      previousName: isNew ? '' : data.name,
+      name: $('f-mcp-name').value.trim(),
+      transport: $('f-mcp-transport').value,
+      command: $('f-mcp-cmd').value.trim(),
+      args: $('f-mcp-args').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+      env: linesToKv($('f-mcp-env').value),
+      url: $('f-mcp-url').value.trim(),
+      headers: linesToKv($('f-mcp-headers').value),
+      disabled: Boolean($('f-mcp-disabled')?.checked),
+    });
 
     openModal(isNew ? '添加 MCP Server' : `编辑 MCP: ${data.name}`, html, [
       { label: '取消', className: 'btn', onClick: closeModal },
       {
+        label: '校验配置',
+        className: 'btn',
+        onClick: async () => {
+          const box = $('mcp-editor-verify-box');
+          box.classList.remove('hidden');
+          box.innerHTML = '<div class="muted">正在执行配置检查与协议握手…</div>';
+          try {
+            const draft = collectMcpPayload();
+            const result = await verifySingleMcp(draft, { isDraft: true });
+            const tone = result.status === 'ok' ? 'good' : result.status === 'warn' ? 'warn' : 'bad';
+            const label = result.ok
+              ? `可用 · 发现 ${result.toolCount} 个工具 (${result.latencyMs}ms)`
+              : `校验失败 (${result.latencyMs}ms)`;
+            const toolNames = (result.tools || []).slice(0, 8).map((t) => t.name).join(', ');
+            const extraTools = result.toolCount > 8 ? ` 等共 ${result.toolCount} 个` : '';
+            box.innerHTML = `
+              <div class="badges"><span class="pill ${tone}">${label}</span></div>
+              ${result.error ? `<div style="color:var(--bad)">${esc(result.error)}</div>` : ''}
+              ${toolNames ? `<div class="muted mono">工具：${esc(toolNames)}${esc(extraTools)}</div>` : ''}
+              ${result.stderr ? `<pre class="verify-log" style="margin-bottom:0">${esc(result.stderr)}</pre>` : ''}
+            `;
+          } catch (err) {
+            box.innerHTML = `<div style="color:var(--bad)">${esc(err.message || '校验失败')}</div>`;
+          }
+        },
+      },
+      {
         label: '保存配置',
         className: 'btn btn-primary',
         onClick: async () => {
-          const transport = $('f-mcp-transport').value;
-          const payload = {
-            scope: isNew ? ($('f-mcp-scope')?.value || 'master') : data.scope,
-            previousName: isNew ? '' : data.name,
-            name: $('f-mcp-name').value.trim(),
-            transport,
-            command: $('f-mcp-cmd').value.trim(),
-            args: $('f-mcp-args').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
-            env: linesToKv($('f-mcp-env').value),
-            url: $('f-mcp-url').value.trim(),
-            headers: linesToKv($('f-mcp-headers').value),
-          };
+          const payload = collectMcpPayload();
           const res = await apiPost('/api/mcp/save', payload);
           if (res.ok) {
+            if (!isNew && item?.id) {
+              delete state.mcpVerify[item.id];
+            }
+            delete state.mcpVerify[`${payload.scope}:${payload.name}`];
             closeModal();
-            showToast('MCP 配置已保存（可点击「重载 MCP」或「跨端同步」）');
+            showToast('MCP 配置已保存（可点击「使用校验」或「重载 MCP」）');
             refreshAll();
           } else {
             showToast(res.error || '保存失败', 'err');
@@ -544,6 +993,9 @@
         onClick: async () => {
           const res = await apiPost(saveEndpoint, { scope, rawJson: $('f-raw-json').value });
           if (res.ok) {
+            if (saveEndpoint === '/api/mcp/save') {
+              state.mcpVerify = {};
+            }
             closeModal();
             showToast('JSON 已保存');
             refreshAll();
@@ -569,16 +1021,65 @@
     return `<span class="pill ${map[t.status] || ''}">${esc(t.statusLabel || t.status)}</span>`;
   }
 
+  /**
+   * 渲染「跨端同步」二级子 Tab、分类开关、工具栏及当前分类下的目标卡片
+   */
   function renderClients() {
     const targets = state.overview.targets || [];
-    const enabledCount = targets.filter((t) => t.enabled).length;
-    const syncedCount = targets.filter(
-      (t) => t.enabled && (t.status === 'synced' || t.status === 'linked' || t.status === 'master_self'),
+    const syncCategories = getSyncCategories();
+    const activeCat = SYNC_CAT_META[state.activeSyncCat] ? state.activeSyncCat : 'rules';
+    const meta = SYNC_CAT_META[activeCat];
+    const catEnabled = syncCategories[activeCat] !== false;
+
+    // 同步二级子 Tab 选中样式与各分类徽章
+    document.querySelectorAll('.subtab').forEach((btn) => {
+      const cat = btn.dataset.syncCat;
+      btn.classList.toggle('active', cat === activeCat);
+      const badgeEl = $(`badge-sync-${cat}`);
+      if (!badgeEl) return;
+      const list = targets.filter((t) => getTargetCategory(t) === cat);
+      if (syncCategories[cat] === false) {
+        badgeEl.textContent = '已关闭';
+      } else {
+        const drifted = list.filter(
+          (t) => t.enabled && !t.isMasterSelf && (t.status === 'drifted' || t.status === 'missing' || t.status === 'broken_link'),
+        ).length;
+        badgeEl.textContent = drifted > 0 ? `${drifted} 待同步` : String(list.filter((t) => t.enabled).length);
+      }
+    });
+
+    const catTargets = targets.filter((t) => getTargetCategory(t) === activeCat);
+    const enabledTargets = catTargets.filter((t) => t.enabled);
+    const syncableTargets = enabledTargets.filter((t) => !t.isMasterSelf);
+    const syncedCount = enabledTargets.filter(
+      (t) => t.status === 'synced' || t.status === 'linked' || t.status === 'master_self',
     ).length;
-    $('clients-summary').textContent = `已启用 ${enabledCount} 个目标 · ${syncedCount}/${enabledCount} 处于最新同步/链接状态`;
+
+    $('clients-summary').textContent = catEnabled
+      ? `${meta.label}已启用 ${enabledTargets.length} 个目标 · ${syncedCount}/${enabledTargets.length} 处于最新状态`
+      : `${meta.label}同步已关闭 · 共 ${catTargets.length} 个目标`;
+
+    const chkCat = $('chk-sync-cat-enable');
+    chkCat.checked = catEnabled;
+    $('label-sync-cat-enable').textContent = catEnabled ? `本分类同步：已开启` : `本分类同步：已关闭`;
+    $('sync-cat-notice').classList.toggle('hidden', catEnabled);
+
+    const btnPreviewSync = $('btn-preview-sync-cat');
+    btnPreviewSync.textContent = `预览并同步已启用${meta.label}`;
+    btnPreviewSync.disabled = !catEnabled || syncableTargets.length === 0;
+    btnPreviewSync.title = !catEnabled
+      ? `请先开启「${meta.label}」分类同步开关`
+      : syncableTargets.length === 0
+        ? `当前分类没有需要同步的已启用目标`
+        : `预览并确认同步当前分类已启用的目标`;
 
     const container = $('clients-list');
-    container.innerHTML = targets.map((t) => {
+    if (!catTargets.length) {
+      container.innerHTML = `<div class="empty-box">当前「${esc(meta.label)}」分类下暂无同步目标，可点击「+ 自定义目标」添加。</div>`;
+      return;
+    }
+
+    container.innerHTML = catTargets.map((t) => {
       const modeNames = {
         'sync-replace': '覆盖同步',
         'sync-merge-json': 'JSON局部合并',
@@ -613,7 +1114,7 @@
           <div class="card-actions">
             ${!t.isMasterSelf ? `
               <button class="btn btn-xs btn-preview-target" data-id="${esc(t.id)}" type="button">预览差异</button>
-              <button class="btn btn-xs btn-primary btn-sync-target" data-id="${esc(t.id)}" type="button">${t.mode === 'junction' || t.mode === 'hardlink' ? '建立链接' : '立即同步'}</button>
+              <button class="btn btn-xs btn-primary btn-sync-target" data-id="${esc(t.id)}" type="button" ${!catEnabled ? 'disabled title="当前分类同步已关闭"' : ''}>${t.mode === 'junction' || t.mode === 'hardlink' ? '建立链接' : '立即同步'}</button>
             ` : ''}
             <button class="btn btn-xs btn-edit-target" data-id="${esc(t.id)}" type="button">配置</button>
             ${t.hasBackup ? `<button class="btn btn-xs btn-rollback-target" data-id="${esc(t.id)}" type="button">回滚</button>` : ''}
@@ -632,11 +1133,12 @@
     });
 
     container.querySelectorAll('.btn-preview-target').forEach((btn) => {
-      btn.addEventListener('click', () => previewAndConfirmSync([btn.dataset.id]));
+      btn.addEventListener('click', () => previewAndConfirmSync([btn.dataset.id], { allowApply: catEnabled }));
     });
 
     container.querySelectorAll('.btn-sync-target').forEach((btn) => {
       btn.addEventListener('click', async () => {
+        if (!catEnabled) return;
         const res = await apiPost('/api/targets/sync', { ids: [btn.dataset.id] });
         if (res.ok) {
           showToast('同步/链接完成');
@@ -678,7 +1180,12 @@
     });
   }
 
-  async function previewAndConfirmSync(ids = null) {
+  /**
+   * 弹出指定目标的 Dry-Run Diff 预览框，按分类开关决定是否允许确认写入
+   * @param {string[]|null} ids 需要预览的目标 ID 列表
+   * @param {{ allowApply?: boolean, title?: string }} options 预览弹窗选项
+   */
+  async function previewAndConfirmSync(ids = null, { allowApply = true, title = '变更预览（Dry-Run Diff）' } = {}) {
     const res = await apiPost('/api/targets/preview', ids ? { ids } : {});
     if (!res.ok) {
       showToast(res.error || '预览失败', 'err');
@@ -714,36 +1221,47 @@
         </div>`;
     }).join('');
 
-    openModal('变更预览（Dry-Run Diff）', html || '<div class="empty-box">没有已启用的目标</div>', [
-      { label: '取消', className: 'btn', onClick: closeModal },
-      {
+    const footButtons = [{ label: allowApply ? '取消' : '关闭', className: 'btn', onClick: closeModal }];
+    if (allowApply) {
+      footButtons.push({
         label: '确认执行同步/链接',
         className: 'btn btn-primary',
         onClick: async () => {
           const applyRes = await apiPost('/api/targets/sync', ids ? { ids } : {});
           closeModal();
           if (applyRes.ok) {
-            showToast('全部目标已同步完成（已自动保留 .bak 备份）');
+            showToast('所选目标已同步完成（已自动保留 .bak 备份）');
           } else {
             const firstErr = applyRes.results?.find((r) => !r.ok)?.error || applyRes.error || '部分同步失败';
             showToast(firstErr, 'err');
           }
           refreshAll();
         },
-      },
-    ]);
+      });
+    }
+
+    const noticeHtml = allowApply
+      ? ''
+      : '<div class="cat-notice" style="margin-bottom:10px">当前分类同步已关闭，本次仅为只读差异预览。</div>';
+
+    openModal(title, noticeHtml + (html || '<div class="empty-box">没有可预览的目标</div>'), footButtons);
   }
 
-  function openTargetEditor(target = null) {
+  /**
+   * 打开同步目标的新建/编辑弹窗
+   * @param {object|null} target 已有目标对象，为空时表示新建
+   * @param {string} defaultKind 新建时预选的配置类型
+   */
+  function openTargetEditor(target = null, defaultKind = 'rules') {
     const isNew = !target;
     const data = target || {
       id: '',
       name: '',
       client: 'custom',
-      kind: 'rules',
+      kind: defaultKind || 'rules',
       targetPath: '',
       sourcePath: '',
-      mode: 'sync-replace',
+      mode: defaultKind === 'skills_dir' ? 'junction' : 'sync-replace',
       mergeKey: 'mcpServers',
       enabled: true,
       builtin: false,
@@ -961,6 +1479,30 @@
   });
 
   $('btn-new-mcp').addEventListener('click', () => openMcpEditor());
+  $('btn-mcp-verify-all').addEventListener('click', async () => {
+    if (state.mcpVerifyAllPending) return;
+    state.mcpVerifyAllPending = true;
+    renderMcp();
+    try {
+      const res = await apiPost('/api/mcp/verify-all', {});
+      if (!res.ok) {
+        throw new Error(res.error || '批量校验失败');
+      }
+      let okCount = 0;
+      let failCount = 0;
+      for (const item of res.results || []) {
+        state.mcpVerify[item.id] = item;
+        if (item.status === 'fail') failCount++;
+        else if (item.status === 'ok' || item.status === 'warn') okCount++;
+      }
+      showToast(`校验完成：${okCount} 个可用${failCount ? `，${failCount} 个异常` : ''}`, failCount ? 'err' : 'ok');
+    } catch (err) {
+      showToast(err.message || '批量校验失败', 'err');
+    } finally {
+      state.mcpVerifyAllPending = false;
+      renderMcp();
+    }
+  });
   $('select-mcp-template').addEventListener('change', (e) => {
     const tpl = state.overview?.templates?.mcp?.find((t) => t.id === e.target.value);
     e.target.value = '';
@@ -976,14 +1518,57 @@
     else showToast(`重载失败（可前往 ... > MCP Servers 手动刷新）: ${res.error}`, 'err');
   });
 
-  $('btn-preview-all').addEventListener('click', () => previewAndConfirmSync(null));
-  $('btn-sync-all').addEventListener('click', async () => {
-    const res = await apiPost('/api/targets/sync', {});
-    if (res.ok) showToast('已同步全部启用目标（已自动生成 .bak 备份）');
-    else showToast(res.results?.find((r) => !r.ok)?.error || res.error || '部分同步失败', 'err');
-    refreshAll();
+  document.querySelectorAll('.subtab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cat = btn.dataset.syncCat;
+      if (!cat || !SYNC_CAT_META[cat]) return;
+      state.activeSyncCat = cat;
+      saveSyncCat(cat);
+      if (state.overview) renderClients();
+    });
   });
-  $('btn-new-target').addEventListener('click', () => openTargetEditor());
+
+  $('chk-sync-cat-enable').addEventListener('change', async (e) => {
+    const cat = state.activeSyncCat;
+    const enabled = e.target.checked;
+    const label = SYNC_CAT_META[cat]?.label || cat;
+    const res = await apiPost('/api/settings', {
+      syncCategories: { [cat]: enabled },
+    });
+    if (res.ok) {
+      showToast(enabled ? `已开启「${label}」分类同步` : `已关闭「${label}」分类同步（交由外部工具托管）`);
+      refreshAll();
+    } else {
+      e.target.checked = !enabled;
+      showToast(res.error || '更新分类开关失败', 'err');
+    }
+  });
+
+  $('btn-preview-sync-cat').addEventListener('click', () => {
+    const cat = state.activeSyncCat;
+    const meta = SYNC_CAT_META[cat] || SYNC_CAT_META.rules;
+    const syncCategories = getSyncCategories();
+    if (!syncCategories[cat]) {
+      showToast(`「${meta.label}」分类同步已关闭，请先开启后再同步`, 'err');
+      return;
+    }
+    const ids = (state.overview?.targets || [])
+      .filter((t) => getTargetCategory(t) === cat && t.enabled && !t.isMasterSelf)
+      .map((t) => t.id);
+    if (!ids.length) {
+      showToast(`当前「${meta.label}」分类没有已启用的待同步目标`, 'err');
+      return;
+    }
+    previewAndConfirmSync(ids, {
+      allowApply: true,
+      title: `预览并同步已启用${meta.label}（Dry-Run Diff）`,
+    });
+  });
+
+  $('btn-new-target').addEventListener('click', () => {
+    const defaultKind = SYNC_CAT_META[state.activeSyncCat]?.defaultKind || 'rules';
+    openTargetEditor(null, defaultKind);
+  });
 
   $('btn-hook-template').addEventListener('click', async () => {
     const tpl = state.overview?.templates?.hooks?.[0];

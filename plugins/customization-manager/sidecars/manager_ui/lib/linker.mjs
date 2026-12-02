@@ -34,11 +34,92 @@ import { mergeTomlMcpServers, parseTomlMcpServers } from './toml-mcp.mjs';
 
 const IS_WIN = process.platform === 'win32';
 
+/** 跨端同步分类顺序与中文显示名 */
+export const SYNC_CATEGORIES = ['rules', 'mcp', 'skills'];
+export const SYNC_CATEGORY_LABELS = {
+  rules: '规则',
+  mcp: 'MCP',
+  skills: '技能',
+};
+
 function normPath(p) {
   const r = resolve(p);
   return IS_WIN ? r.toLowerCase() : r;
 }
 
+/**
+ * 提取合法的分类同步开关字段，仅保留布尔值
+ * @param {Record<string, unknown>} raw 原始开关对象
+ * @returns {Partial<Record<'rules'|'mcp'|'skills', boolean>>} 规范化后的分类开关
+ */
+function normalizeSyncCategoriesPatch(raw) {
+  if (!raw || typeof raw !== 'object') return {};
+  const out = {};
+  for (const cat of SYNC_CATEGORIES) {
+    if (typeof raw[cat] === 'boolean') {
+      out[cat] = raw[cat];
+    }
+  }
+  return out;
+}
+
+/**
+ * 根据同步目标或其 kind 字段归类到对应子 Tab 分类
+ * @param {object|string} targetOrKind 目标配置对象或 kind 字符串
+ * @returns {'rules'|'mcp'|'skills'} 所属跨端同步分类
+ */
+export function getTargetCategory(targetOrKind) {
+  const kind = typeof targetOrKind === 'string' ? targetOrKind : targetOrKind?.kind;
+  if (kind === 'mcp') return 'mcp';
+  if (kind === 'skills_dir') return 'skills';
+  // rules、rules_dir 及其他未识别类型统一归入规则分类
+  return 'rules';
+}
+
+/**
+ * 解析最终生效的三类同步开关；未显式配置时按该分类是否存在已启用目标自动推导
+ * @param {object} settings 当前设置对象
+ * @param {Array<object>} targets 当前目标列表
+ * @returns {{ rules: boolean, mcp: boolean, skills: boolean }} 解析后的分类同步开关
+ */
+export function resolveSyncCategories(settings, targets = []) {
+  const saved = normalizeSyncCategoriesPatch(settings?.syncCategories);
+  const resolved = {};
+  for (const cat of SYNC_CATEGORIES) {
+    if (typeof saved[cat] === 'boolean') {
+      resolved[cat] = saved[cat];
+    } else {
+      // 首次未手动配置时，按分类下是否有已启用目标推导默认开关状态
+      resolved[cat] = targets.some((t) => getTargetCategory(t) === cat && Boolean(t.enabled));
+    }
+  }
+  return resolved;
+}
+
+/**
+ * 校验目标所属分类是否允许执行同步写入
+ * @param {object} target 同步目标对象
+ * @param {{ rules: boolean, mcp: boolean, skills: boolean }} syncCategories 已解析的分类开关
+ * @returns {{ allowed: boolean, category: string, label: string, error?: string }} 校验结果
+ */
+export function checkTargetSyncAllowed(target, syncCategories) {
+  const category = getTargetCategory(target);
+  const label = SYNC_CATEGORY_LABELS[category] || category;
+  if (syncCategories && syncCategories[category] === false) {
+    return {
+      allowed: false,
+      category,
+      label,
+      error: `分类「${label}」已关闭同步，请在对应页签开启「本分类同步」后再试。`,
+    };
+  }
+  return { allowed: true, category, label };
+}
+
+/**
+ * 读取插件持久化设置（包含主源路径、工作区与显式配置的分类同步开关）
+ * @returns {{ masterDir: string, activeWorkspace: string, syncCategories: Record<string, boolean> }} 当前设置
+ */
 export function loadSettings() {
   const settingsPath = join(getDataDir(), 'settings.json');
   const res = readJsonSafe(settingsPath, {});
@@ -46,17 +127,28 @@ export function loadSettings() {
   return {
     masterDir: data.masterDir ? resolveUserPath(data.masterDir) : getConfigDir(),
     activeWorkspace: data.activeWorkspace ? resolveUserPath(data.activeWorkspace) : '',
+    syncCategories: normalizeSyncCategoriesPatch(data.syncCategories),
   };
 }
 
+/**
+ * 增量更新并持久化插件设置
+ * @param {object} patch 需要更新的字段补丁
+ * @returns {{ masterDir: string, activeWorkspace: string, syncCategories: Record<string, boolean> }} 保存后的设置
+ */
 export function saveSettings(patch = {}) {
   const settingsPath = join(getDataDir(), 'settings.json');
   const current = loadSettings();
+  const nextSyncCategories = {
+    ...current.syncCategories,
+    ...normalizeSyncCategoriesPatch(patch.syncCategories),
+  };
   const next = {
     masterDir: patch.masterDir !== undefined ? resolveUserPath(patch.masterDir || getConfigDir()) : current.masterDir,
     activeWorkspace: patch.activeWorkspace !== undefined
       ? (patch.activeWorkspace ? resolveUserPath(patch.activeWorkspace) : '')
       : current.activeWorkspace,
+    syncCategories: nextSyncCategories,
   };
   backupAndWriteText(settingsPath, `${JSON.stringify(next, null, 2)}\n`, [getDataDir()]);
   return next;
@@ -375,6 +467,7 @@ export function inspectTarget(target, masterBundle) {
   const resolvedTarget = resolveUserPath(target.targetPath);
   const sourcePath = getSourceForTarget(target, masterBundle);
   const isMasterSelf = normPath(resolvedTarget) === normPath(sourcePath);
+  const category = getTargetCategory(target);
 
   const clientDir = target.kind?.endsWith('_dir') ? dirname(resolvedTarget) : dirname(resolvedTarget);
   const clientDirExists = existsSync(clientDir);
@@ -412,6 +505,7 @@ export function inspectTarget(target, masterBundle) {
   if (isMasterSelf) {
     return {
       ...target,
+      category,
       resolvedTarget,
       sourcePath,
       isMasterSelf: true,
@@ -444,6 +538,7 @@ export function inspectTarget(target, masterBundle) {
     }
     return {
       ...target,
+      category,
       resolvedTarget,
       sourcePath,
       isMasterSelf: false,
@@ -461,6 +556,7 @@ export function inspectTarget(target, masterBundle) {
   if (target.mode === 'hardlink' && linkKind === 'hardlink') {
     return {
       ...target,
+      category,
       resolvedTarget,
       sourcePath,
       isMasterSelf: false,
@@ -479,6 +575,7 @@ export function inspectTarget(target, masterBundle) {
   if (error || desiredText === null) {
     return {
       ...target,
+      category,
       resolvedTarget,
       sourcePath,
       isMasterSelf: false,
@@ -514,6 +611,7 @@ export function inspectTarget(target, masterBundle) {
 
   return {
     ...target,
+    category,
     resolvedTarget,
     sourcePath,
     isMasterSelf: false,

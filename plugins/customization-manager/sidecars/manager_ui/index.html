@@ -72,6 +72,7 @@
         <div class="toolbar-card">
           <div class="toolbar">
             <button id="btn-new-mcp" class="btn btn-primary btn-xs" type="button">+ 添加 MCP</button>
+            <button id="btn-mcp-verify-all" class="btn btn-xs" type="button" title="批量校验已配置的 MCP 服务是否可用并列出工具">一键校验</button>
             <button id="btn-mcp-raw" class="btn btn-ghost btn-xs" type="button">原始 JSON</button>
             <button id="btn-mcp-reload" class="btn btn-ghost btn-xs" type="button" title="触发 Antigravity 重载 MCP 服务">重载 MCP</button>
           </div>
@@ -84,13 +85,22 @@
 
       <!-- TAB: CLIENTS & LINKS -->
       <section id="panel-clients" class="panel hidden">
+        <nav class="subtabs" role="tablist" aria-label="跨端同步分类">
+          <button class="subtab active" data-sync-cat="rules" type="button">规则 <span id="badge-sync-rules" class="tab-badge">0</span></button>
+          <button class="subtab" data-sync-cat="mcp" type="button">MCP <span id="badge-sync-mcp" class="tab-badge">0</span></button>
+          <button class="subtab" data-sync-cat="skills" type="button">技能 <span id="badge-sync-skills" class="tab-badge">0</span></button>
+        </nav>
         <div class="toolbar-card">
-          <div class="sync-summary">
+          <div class="sync-summary-row">
             <span id="clients-summary" class="muted">检测中…</span>
+            <label class="toggle-switch" title="关闭后将禁止向该分类写入，避免与外部工具冲突">
+              <input id="chk-sync-cat-enable" type="checkbox" checked>
+              <span id="label-sync-cat-enable">本分类同步</span>
+            </label>
           </div>
+          <div id="sync-cat-notice" class="cat-notice hidden">当前分类同步已关闭（已交由外部工具托管），仅支持只读预览与查看配置。</div>
           <div class="toolbar">
-            <button id="btn-preview-all" class="btn btn-ghost btn-xs" type="button">预览全部差异</button>
-            <button id="btn-sync-all" class="btn btn-primary btn-xs" type="button">一键同步已启用</button>
+            <button id="btn-preview-sync-cat" class="btn btn-primary btn-xs" type="button">预览并同步已启用规则</button>
             <button id="btn-new-target" class="btn btn-ghost btn-xs" type="button">+ 自定义目标</button>
           </div>
         </div>
