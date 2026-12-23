@@ -5,7 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { ALLOWED_REASONING_EFFORTS, ConfigStore, clampSyncWait } from './config-store.mjs';
-import { JobStore } from './job-store.mjs';
+import { JobStore, normalizeWritePath } from './job-store.mjs';
 import { executeCodexTask, rollbackCodexJob, runCodexDoctor } from './codex-runner.mjs';
 import { fetchLiveCodexRateLimits, readCodexProfile } from './codex-account.mjs';
 import { listAvailableSkills, resolveSkillsPromptBlock } from './skill-resolver.mjs';
@@ -77,9 +77,16 @@ function loadUiHtml() {
 const DATA_DIR = resolveDataDir(process.argv.slice(2));
 const configStore = new ConfigStore(DATA_DIR);
 const jobStore = new JobStore(DATA_DIR);
+/** 启动互斥和运行中写入保护仅覆盖当前 MCP 服务实例，多个进程之间不共享锁。 */
+const startingWrites = new Map();
+const groupProperty = { type: 'string', description: '任务组标识，最多保留 80 个字符' };
+const jobIdsProperty = { type: 'array', items: { type: 'string' }, minItems: 1, description: '目标任务 ID 列表' };
+const concurrentWriteProperty = { type: 'boolean', description: '显式允许同目录并发写入，默认禁止，优先使用独立工作树' };
 
 /** 三个任务工具共享软等待和精简启动契约，临时会话仅适用于新任务。 */
 const runtimeProperties = {
+  group_id: groupProperty,
+  phase: { type: 'string', description: '当前任务阶段，最多保留 60 个字符，返工时需重新指定' },
   slim_runtime: { type: 'boolean', description: '精简启动，屏蔽桌面端 MCP、插件与记忆，默认开启，不兼容时自动回退' },
   sync_wait_sec: {
     type: 'number', minimum: 0, maximum: 150,
@@ -171,6 +178,7 @@ const TOOLS = [
           description: '沙箱权限级别：read-only（只读）或 workspace-write（允许修改工作区）',
         },
         worktree: { type: 'boolean', description: '是否在独立 Git worktree 中执行任务' },
+        allow_concurrent_write: concurrentWriteProperty,
         ...runtimeProperties,
         ephemeral: ephemeralProperty,
         background: {
@@ -249,7 +257,8 @@ const TOOLS = [
         prompt: { type: 'string', description: '追问或返工修改指令' },
         cwd: { type: 'string', description: '目标工作区根目录绝对路径' },
         thread_id: { type: 'string', description: '要继续的 Codex 会话 thread_id' },
-        use_last: { type: 'boolean', description: '若未指定 thread_id，是否继续最近一次会话' },
+        use_last: { type: 'boolean', description: '为 true 或未指定有效 thread_id 时继续最近一次会话，优先于 thread_id' },
+        allow_concurrent_write: concurrentWriteProperty,
         ...runtimeProperties,
         model: { type: 'string', description: '可选：覆盖模型名称' },
         reasoning_effort: { type: 'string', enum: [...ALLOWED_REASONING_EFFORTS] },
@@ -347,11 +356,17 @@ const TOOLS = [
     name: 'codex_job_status',
     title: '查询 Codex 任务状态',
     description:
-      '查询指定 job_id 或最近任务队列的实时进度、结构化时间线、改动文件列表与最终结果。传入 wait_sec 时服务端会挂起等待直到任务完成或超时，避免频繁轮询。',
+      '按 job_id、job_ids 或 group_id 查询并确认通知。列表与分组同时指定时取交集。无参仅列出最近任务。',
     inputSchema: {
       type: 'object',
       properties: {
         job_id: { type: 'string', description: '要查询的任务 ID；留空则返回最近任务列表' },
+        job_ids: jobIdsProperty,
+        group_id: groupProperty,
+        wait_mode: {
+          type: 'string', enum: ['any', 'all'], default: 'any',
+          description: '批量等待任一运行中任务结束或新停滞（any），或等待全部任务结束（all）',
+        },
         wait_sec: {
           type: 'number',
           description: '可选：服务端最大阻塞等待秒数（0-180），任务完成时立即返回',
@@ -365,12 +380,14 @@ const TOOLS = [
   {
     name: 'codex_job_cancel',
     title: '终止运行中的 Codex 任务',
-    description: '强制终止指定 job_id 对应的正在运行的 codex-cli 子进程树。',
+    description: '按单个 ID、ID 列表或分组终止运行中的任务，三种选择器只能传一种。',
     inputSchema: {
       type: 'object',
-      required: ['job_id'],
+      oneOf: [{ required: ['job_id'] }, { required: ['job_ids'] }, { required: ['group_id'] }],
       properties: {
         job_id: { type: 'string', description: '要终止的任务 ID' },
+        job_ids: jobIdsProperty,
+        group_id: groupProperty,
       },
     },
     _meta: {
@@ -600,13 +617,36 @@ function toolResult(text, structuredContent, isError = false) {
  */
 async function dispatchTask(options, args, cfg) {
   const syncWaitSec = args.background === true ? 0 : clampSyncWait(args.sync_wait_sec, cfg.defaultSyncWaitSec);
-  let job = await executeCodexTask({
+  const sharedWrite = options.sandbox === 'workspace-write' && options.worktree !== true;
+  const key = sharedWrite ? normalizeWritePath(options.cwd) : '';
+  if (sharedWrite) {
+    // 等到前一个请求完成建档即可检查冲突，无需等到其子进程结束。
+    while (startingWrites.has(key)) await startingWrites.get(key);
+    const conflict = args.allow_concurrent_write === true ? null : jobStore.findConflictingWriteJob(options.cwd);
+    if (conflict) {
+      const message = `请等待任务 ${conflict.id} 结束，或使用 codex_exec 的 worktree: true 隔离写入，或改用 sandbox: "read-only"。`;
+      return toolResult(`CONCURRENT_WRITE_CONFLICT：${options.cwd} 已有写任务。${message}`, {
+        error: 'CONCURRENT_WRITE_CONFLICT', conflictJobId: conflict.id,
+        conflictGroupId: conflict.groupId, cwd: options.cwd, message,
+      }, true);
+    }
+  }
+  const metadata = { groupId: args.group_id ?? options.groupId, phase: args.phase };
+  const startup = jobStore.withJobMetadata(metadata, () => executeCodexTask({
     ...options,
     background: true,
     slimRuntime: typeof args.slim_runtime === 'boolean' ? args.slim_runtime : cfg.slimRuntime,
     ephemeral: options.kind !== 'resume' &&
       (typeof args.ephemeral === 'boolean' ? args.ephemeral : cfg.ephemeral),
-  }, jobStore);
+  }, jobStore));
+  // 启动失败只向本次调用报告，其他请求仍可重新检查并启动。
+  if (sharedWrite) startingWrites.set(key, startup.then(() => {}, () => {}));
+  let job;
+  try {
+    job = await startup;
+  } finally {
+    if (sharedWrite) startingWrites.delete(key);
+  }
   if (syncWaitSec > 0) {
     job = await jobStore.waitForJob(job.id, syncWaitSec);
     // 同步响应已经展示了终态或本轮停滞，普通等待超时仍需保留后续通知。
@@ -681,6 +721,8 @@ function getDashboardSkills(cwd = '') {
 function summarizeJobForList(job) {
   return {
     id: job.id,
+    groupId: job.groupId,
+    phase: job.phase,
     kind: job.kind,
     source: job.source,
     status: job.status,
@@ -722,6 +764,42 @@ function summarizeJobForList(job) {
     events: [],
     isSummary: true,
   };
+}
+
+/**
+ * 将批量查询或取消的参数解析为固定目标集，避免空选择器误命中未分组任务。
+ * @param {object} args 工具参数，同时指定组和列表时仅查询交集
+ * @returns {object|null} 分组与任务编号，非批量请求返回空值
+ */
+function resolveBatchTargets(args) {
+  const groupId = String(args.group_id || '').trim().slice(0, 80);
+  const ids = Array.isArray(args.job_ids) ? args.job_ids.map((id) => String(id || '').trim()).filter(Boolean) : [];
+  if (!groupId) return ids.length ? { groupId, jobIds: ids } : null;
+  // 活跃任务可能多于磁盘历史上限，按组操作需覆盖全部在内存中的任务。
+  const groupIds = jobStore.listJobsByGroup(groupId, Infinity).map((job) => job.id);
+  const members = new Set(groupIds);
+  return { groupId, jobIds: Array.isArray(args.job_ids) ? ids.filter((id) => members.has(id)) : groupIds };
+}
+
+/**
+ * 等待并确认本批任务的通知，返回模型可读的汇总和完整任务快照。
+ * @param {object} targets 已解析的分组与任务编号
+ * @param {object} args 等待模式及超时参数
+ * @returns {Promise<object>} MCP 批量查询结果
+ */
+async function batchJobStatus({ groupId, jobIds }, args) {
+  const mode = args.wait_mode ?? 'any';
+  if (!['any', 'all'].includes(mode)) throw new Error('wait_mode 只能为 any 或 all');
+  // 在等待结束时一次性确认并汇总，避免再次读取时明细已变而计数仍停留在旧状态。
+  const result = await jobStore.waitForJobs(jobIds, args.wait_sec, mode, true);
+  const { total, running, completed, failed, cancelled, stalled } = result.summary;
+  const lines = [
+    `${groupId ? `组 ${groupId} · ` : ''}共 ${total} 项，running ${running}，completed ${completed}，failed ${failed}，cancelled ${cancelled}，stalled ${stalled}`,
+    ...result.jobs.map((job) => `- [${job.status}${job.stalled ? ' / stalled' : ''}] ${job.id} (${job.kind}, ${job.elapsedSec}s) ${job.phase} ${job.cwd}`),
+  ];
+  if (result.timedOut) lines.push('本次等待已超时，运行中的任务仍在继续。');
+  if (result.missingJobIds.length) lines.push(`未找到任务 ${result.missingJobIds.join(', ')}`);
+  return toolResult(lines.join('\n'), { groupId, ...result });
 }
 
 /**
@@ -871,11 +949,12 @@ async function handleToolCall(name, args = {}) {
       case 'codex_resume': {
         const cfg = configStore.getConfig();
         const targetCwd = args.cwd || cfg.defaultCwd;
-        const prevJob = args.thread_id
-          ? jobStore.findJobByThreadId(args.thread_id)
-          : args.use_last
-            ? jobStore.findLatestJobByCwd(targetCwd)
-            : null;
+        // 与执行器的 --last 分支一致，避免同时给出两个参数时从被忽略的线程继承元数据。
+        const threadId = String(args.thread_id || '').trim();
+        const useLast = Boolean(args.use_last) || !threadId;
+        const prevJob = useLast
+          ? jobStore.findLatestJobByCwd(targetCwd)
+          : jobStore.findJobByThreadId(threadId);
         const conversationId =
           String(args.conversation_id || '').trim() || prevJob?.conversationId || '';
         const conversationTitle =
@@ -898,14 +977,15 @@ async function handleToolCall(name, args = {}) {
         return await dispatchTask(
           {
             kind: 'resume',
+            groupId: prevJob?.groupId,
             source: args.source || 'model',
             prompt: finalResumePrompt,
             cwd: targetCwd,
             conversationId,
             conversationTitle,
             projectName,
-            threadId: args.thread_id || '',
-            useLast: Boolean(args.use_last),
+            threadId: useLast ? '' : threadId,
+            useLast,
             model: args.model !== undefined ? args.model : cfg.defaultModel,
             reasoningEffort:
               args.reasoning_effort !== undefined
@@ -998,6 +1078,8 @@ async function handleToolCall(name, args = {}) {
       }
 
       case 'codex_job_status': {
+        const targets = resolveBatchTargets(args);
+        if (targets) return await batchJobStatus(targets, args);
         if (args.job_id) {
           const job =
             Number(args.wait_sec) > 0
@@ -1006,7 +1088,7 @@ async function handleToolCall(name, args = {}) {
           if (!job) {
             return toolResult(`未找到任务 ${args.job_id}`, { error: 'NOT_FOUND' }, true);
           }
-          // 仅单任务详情读取会消警，列表与指挥台自动刷新不得吞掉通知。
+          // 仅显式读取目标时消警，列表与指挥台自动刷新不得吞掉通知。
           const acknowledged = jobStore.ackJobNotifications(args.job_id);
           return toolResult(formatJobTextSummary(acknowledged), { job: acknowledged });
         }
@@ -1021,6 +1103,18 @@ async function handleToolCall(name, args = {}) {
       }
 
       case 'codex_job_cancel': {
+        // 直接调用 JSON-RPC 也必须校验选择器，避免误取消整个分组。
+        const selectors = ['job_id', 'job_ids', 'group_id'].filter((key) => args[key] !== undefined);
+        const targets = resolveBatchTargets(args);
+        if (selectors.length !== 1 || (!targets && !String(args.job_id || '').trim())) {
+          return toolResult('请提供 job_id、job_ids 或 group_id 中的一项有效参数。', { error: 'INVALID_ARGUMENT' }, true);
+        }
+        if (targets) {
+          const batch = jobStore.cancelJobs(targets.jobIds);
+          const text = [`共 ${batch.total} 项，已取消 ${batch.cancelledCount} 项，跳过 ${batch.skippedCount} 项。`,
+            ...batch.results.map((item) => `- ${item.jobId} ${item.message}`)].join('\n');
+          return toolResult(text, { groupId: targets.groupId, ...batch });
+        }
         const res = jobStore.cancelJob(args.job_id);
         return toolResult(res.message, res, !res.cancelled && !res.job);
       }
@@ -1165,7 +1259,7 @@ async function handleJsonRpcMessage(msg) {
             },
             serverInfo: {
               name: 'codex-bridge',
-              version: '0.2.0',
+              version: '0.3.0',
             },
           },
         });

@@ -96,6 +96,8 @@ interface JobEvent {
 }
 
 interface JobItem {
+  groupId?: string;
+  phase?: string;
   slimRuntime?: boolean;
   slimFallback?: boolean;
   ephemeral?: boolean;
@@ -1696,6 +1698,17 @@ function buildTimelineHtml(selected: JobItem): string {
 }
 
 /**
+ * 为列表和详情生成只读分组徽章，旧任务缺失的字段不占位。
+ * @param job 当前任务快照
+ * @returns 已转义的分组和阶段徽章
+ */
+function buildGroupBadgesHtml(job: JobItem): string {
+  const clamp = 'max-width:140px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:bottom';
+  return (job.groupId ? `<span class="badge badge-muted" style="${clamp}" title="group:${esc(job.groupId)}">group:${esc(job.groupId)}</span>` : '') +
+    (job.phase ? `<span class="badge badge-muted" style="${clamp}" title="phase:${esc(job.phase)}">phase:${esc(job.phase)}</span>` : '');
+}
+
+/**
  * 生成任务详情头部状态徽章与操作按钮 HTML
  * @param selected 当前选中的任务
  * @returns 头部操作区 HTML
@@ -1716,6 +1729,7 @@ function buildDetailHeadBadgesHtml(selected: JobItem): string {
     ${selected.handoffToBackground ? '<span class="badge">同步转后台</span>' : ''}
     ${selected.noChangesWarning ? `<span class="badge badge-warn">空改动</span>` : ''}
     ${selected.rolledBack ? `<span class="badge badge-rolledback">已回滚</span>` : ''}
+    ${buildGroupBadgesHtml(selected)}
     ${
       selected.status === 'running'
         ? `<button id="btn-cancel-job" type="button" class="btn btn-danger">终止任务</button>`
@@ -1897,6 +1911,7 @@ function patchMonitorInPlace(): boolean {
             ${j.stalled && j.status === 'running' ? `<span class="badge badge-warn">疑似停滞</span>` : ''}
             ${j.noChangesWarning ? `<span class="badge badge-warn">未改文件</span>` : ''}
             ${j.rolledBack ? `<span class="badge badge-rolledback">已回滚</span>` : ''}
+            ${buildGroupBadgesHtml(j)}
           </div>
           <span class="badge badge-muted">${j.source === 'manual' ? '手动发单' : '主模型派发'} · ${esc(j.kind)}</span>
         </div>
@@ -1926,6 +1941,7 @@ function patchMonitorInPlace(): boolean {
 
 /**
  * 渲染任务监工与验收标签页（右侧边栏严格按当前对话隔离；左侧全局视图默认展示全部并支持多文件夹项目分组筛选）
+ * @returns 包含任务徽章和详情的监工页 HTML
  */
 function renderMonitorView(): string {
   const inConvPane = isConversationPane();
@@ -2029,6 +2045,7 @@ function renderMonitorView(): string {
             ${j.stalled && j.status === 'running' ? `<span class="badge badge-warn">疑似停滞</span>` : ''}
             ${j.noChangesWarning ? `<span class="badge badge-warn">未改文件</span>` : ''}
             ${j.rolledBack ? `<span class="badge badge-rolledback">已回滚</span>` : ''}
+            ${buildGroupBadgesHtml(j)}
           </div>
           <span class="badge badge-muted">${j.source === 'manual' ? '手动发单' : '主模型派发'} · ${esc(j.kind)}</span>
         </div>

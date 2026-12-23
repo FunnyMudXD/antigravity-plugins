@@ -2,7 +2,7 @@
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
   "description": "在 Antigravity 中调用本地 codex-cli 指挥 GPT 干活，内置可视化配置与任务指挥台（支持右侧边栏与左侧全屏）。",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": {
     "name": "FunnyMudXD",
     "url": "https://github.com/FunnyMudXD"

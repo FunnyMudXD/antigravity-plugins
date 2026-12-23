@@ -2,12 +2,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 /** 持久化保留的历史任务最大条数 */
 const MAX_STORED_JOBS = 50;
 
 /** 单个任务保留的结构化时间线事件最大条数 */
 const MAX_EVENTS_PER_JOB = 80;
+
+/** 将传入的任务编号去空、去重，返回保持请求顺序的编号列表。 */
+function cleanJobIds(jobIds) {
+  return [...new Set(jobIds.map((id) => String(id || '').trim()).filter(Boolean))];
+}
 
 /**
  * 归一化项目工作区路径，用于跨平台（特别是 Windows 大小写与斜杠差异）的可靠比对
@@ -22,9 +28,47 @@ export function normalizeProjectPath(cwd) {
 }
 
 /**
+ * 为启动互斥与写入占用生成同一个目录键，合并相对路径、目录链接和 Windows 路径别名。
+ * @param {string} cwd 待写入的工作目录
+ * @returns {string} 规范化的真实路径，无法解析链接时使用绝对路径
+ */
+export function normalizeWritePath(cwd) {
+  const raw = String(cwd || '').trim();
+  if (!raw) return '';
+  const absolute = path.resolve(raw);
+  try {
+    return normalizeProjectPath(fs.realpathSync.native(absolute)) || '/';
+  } catch {
+    // 目录尚未创建或无权解析时，仍需合并路径中的 . 和 ..。
+    return normalizeProjectPath(absolute) || '/';
+  }
+}
+
+/**
  * 任务状态与历史记录仓库（内存保存活跃子进程引用，磁盘持久化历史摘要）
  */
 export class JobStore {
+  // 执行器只转交固定的创建参数，通过异步上下文隔离并发请求的分组信息。
+  #metadata = new AsyncLocalStorage();
+
+  /** 按任务分别保留退出中的写入占用，避免同目录多个写进程互相释放。 */
+  #exitingWrites = new Map();
+
+  /** 联合等待期间钉住全部已命中任务（含先完成任务），避免历史裁剪导致误报缺失。 */
+  #pinnedJobs = new Map();
+
+  /** 启动时固定未隔离写任务的真实目录键，避免运行期间目录链接切换导致冲突检查漂移。 */
+  #writePathKeys = new Map();
+
+  /**
+   * 在本次派发范围内传递分组和阶段，返回启动函数的执行结果。
+   * @param {object} metadata 当前任务的分组与阶段
+   * @param {Function} start 调用执行器的函数
+   */
+  withJobMetadata(metadata, start) {
+    return this.#metadata.run(metadata, start);
+  }
+
   /**
    * @param {string} dataDir 插件持久化数据目录
    */
@@ -50,6 +94,8 @@ export class JobStore {
     const idleTimeout = Number(item.idleTimeoutSec);
     return {
       ...item,
+      groupId: String(item.groupId || '').trim().slice(0, 80),
+      phase: String(item.phase || '').trim().slice(0, 60),
       slimRuntime: item.slimRuntime === true,
       slimFallback: item.slimFallback === true,
       ephemeral: item.ephemeral === true,
@@ -108,11 +154,12 @@ export class JobStore {
     try {
       fs.mkdirSync(this.dataDir, { recursive: true });
       const sorted = this.listJobs().slice(0, MAX_STORED_JOBS);
-      // 同步清理内存中超出保留上限且已结束的旧任务
+      // 终态先落盘再唤醒等待者。磁盘仍限 50 条，内存要保留正在交付的结果。
       const keepIds = new Set(sorted.map((item) => item.id));
       for (const [id, job] of this.jobs.entries()) {
-        if (!keepIds.has(id) && job.status !== 'running') {
+        if (!keepIds.has(id) && job.status !== 'running' && !this.waiters.has(id) && !this.#pinnedJobs.has(id)) {
           this.jobs.delete(id);
+          this.#writePathKeys.delete(id);
         }
       }
       fs.writeFileSync(tempPath, JSON.stringify(sorted, null, 2), 'utf8');
@@ -138,11 +185,14 @@ export class JobStore {
    * @returns {object} 新创建的任务对象
    */
   createJob(params) {
+    const metadata = this.#metadata.getStore();
     const id = `job_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const now = new Date().toISOString();
     const parsedIdle = Number(params.idleTimeoutSec);
     const job = {
       id,
+      groupId: String(params.groupId ?? metadata?.groupId ?? '').trim().slice(0, 80),
+      phase: String(params.phase ?? metadata?.phase ?? '').trim().slice(0, 60),
       kind: params.kind || 'exec',
       source: params.source || 'model',
       status: 'running',
@@ -216,6 +266,9 @@ export class JobStore {
       ],
     };
     this.jobs.set(id, job);
+    if (job.sandbox === 'workspace-write' && job.worktree !== true && job.cwd) {
+      this.#writePathKeys.set(id, normalizeWritePath(job.cwd));
+    }
     this.#persist();
     return this.getJob(id);
   }
@@ -245,16 +298,31 @@ export class JobStore {
    * @returns {object|null} 确认后的任务快照，任务不存在时返回空值
    */
   ackJobNotifications(jobId) {
-    const job = this.jobs.get(jobId);
-    if (!job) return null;
-    const status = job.stalled && job.status === 'running' ? 'stalled' : job.status;
-    if (['completed', 'failed', 'stalled'].includes(status) &&
-        (job.ackedStatus !== status || job.ackedStallCount !== job.stallCount)) {
+    return this.ackJobsNotifications([jobId])[0] ?? null;
+  }
+
+  /**
+   * 批量确认本轮已读的终态和停滞，所有变化只写入一次磁盘。
+   * @param {string[]} jobIds 本次读取的任务编号
+   * @returns {object[]} 已确认的任务快照，忽略不存在的编号
+   */
+  ackJobsNotifications(jobIds) {
+    const ids = cleanJobIds(jobIds);
+    let changed = false;
+    for (const id of ids) {
+      const job = this.jobs.get(id);
+      if (!job) continue;
+      const status = job.stalled && job.status === 'running' ? 'stalled' : job.status;
+      if (!['completed', 'failed', 'stalled'].includes(status) ||
+          (job.ackedStatus === status && job.ackedStallCount === job.stallCount)) continue;
       job.ackedStatus = status;
       job.ackedStallCount = job.stallCount;
-      this.#persist();
+      changed = true;
     }
-    return this.getJob(jobId);
+    // 等待者可能刚刚注销，先取确认后的快照，避免持久化裁剪掉本次要交付的旧任务。
+    const jobs = ids.map((id) => this.getJob(id)).filter(Boolean);
+    if (changed) this.#persist();
+    return jobs;
   }
 
   /**
@@ -376,8 +444,8 @@ export class JobStore {
   finishJob(jobId, status, details = {}) {
     const job = this.jobs.get(jobId);
     if (!job) return null;
-    // 若任务已被用户取消，不覆盖为 failed
-    if (job.status === 'cancelled' && status === 'failed') {
+    // 进程关闭回调可能晚于取消操作，不能覆盖已经落盘的终态和取消原因。
+    if (job.status !== 'running') {
       return this.getJob(jobId);
     }
     const now = new Date().toISOString();
@@ -426,6 +494,7 @@ export class JobStore {
   #notifyWaiters(jobId) {
     const set = this.waiters.get(jobId);
     if (!set) return;
+    // 各等待者自行注销，整组等待遇到停滞时仍需接收后续终态。
     for (const wake of set) {
       try {
         wake();
@@ -433,7 +502,80 @@ export class JobStore {
         // 忽略单个回调异常
       }
     }
-    this.waiters.delete(jobId);
+  }
+
+  /**
+   * 等待一批任务发生新变化或全部结束，始终返回完整目标快照与计数。
+   * @param {string[]} jobIds 目标任务编号
+   * @param {number} waitSec 最长等待秒数，零表示立即读取
+   * @param {'any'|'all'} waitMode 任一新终态或新停滞唤醒，或等待全部终态
+   * @param {boolean} acknowledge 是否在生成最终快照时一并确认通知，默认仅读取
+   * @returns {Promise<object>} 任务、状态汇总、缺失编号和超时标记
+   */
+  async waitForJobs(jobIds, waitSec = 0, waitMode = 'any', acknowledge = false) {
+    const ids = cleanJobIds(jobIds);
+    const seconds = Math.max(0, Math.min(180, Number(waitSec) || 0));
+    // 固定本轮仍在运行的任务及停滞次数，避免上轮已读事件反复唤醒。
+    const active = ids.map((id) => this.jobs.get(id))
+      .filter((job) => job?.status === 'running')
+      .map((job) => ({ job, baseline: job.stallCount }));
+    // 钉住本轮所有已命中的目标（包括开始时已完结的任务），防止等待期间历史裁剪导致误报缺失。
+    const pinned = seconds > 0 && active.length ? ids.filter((id) => this.jobs.has(id)) : [];
+    for (const id of pinned) {
+      this.#pinnedJobs.set(id, (this.#pinnedJobs.get(id) || 0) + 1);
+    }
+    let timedOut = false;
+    if (seconds > 0 && active.length) {
+      let timer, wake;
+      try {
+        timedOut = await new Promise((resolve, reject) => {
+          /** 仅在本轮等待条件满足时结束，异常交由外层统一清理。 */
+          wake = () => {
+            try {
+              const ready = waitMode === 'all'
+                ? active.every(({ job }) => job.status !== 'running')
+                : active.some(({ job, baseline }) => job.status !== 'running' ||
+                    (job.stalled && job.stallCount > baseline));
+              if (ready) resolve(false);
+            } catch (err) {
+              reject(err);
+            }
+          };
+          for (const { job } of active) {
+            if (!this.waiters.has(job.id)) this.waiters.set(job.id, new Set());
+            this.waiters.get(job.id).add(wake);
+          }
+          timer = setTimeout(() => resolve(true), seconds * 1000);
+        });
+      } finally {
+        clearTimeout(timer);
+        // 只删除本次注册的回调，保留同一任务上的其他并发等待者。
+        for (const { job } of active) {
+          const set = this.waiters.get(job.id);
+          set?.delete(wake);
+          if (set?.size === 0) this.waiters.delete(job.id);
+        }
+        // 在同步生成快照与 ACK 之前解除钉住，使超出 50 条的旧任务可在 ACK 落盘后正常淘汰。
+        for (const id of pinned) {
+          const next = (this.#pinnedJobs.get(id) || 1) - 1;
+          if (next <= 0) this.#pinnedJobs.delete(id);
+          else this.#pinnedJobs.set(id, next);
+        }
+      }
+    }
+    // 确认与汇总之间不再异步切换，明细、缺失编号和统计均以同一批快照为准。
+    const jobs = acknowledge
+      ? this.ackJobsNotifications(ids)
+      : ids.map((id) => this.getJob(id)).filter(Boolean);
+    const found = new Set(jobs.map((job) => job.id));
+    const missingJobIds = ids.filter((id) => !found.has(id));
+    const summary = { total: 0, running: 0, completed: 0, failed: 0, cancelled: 0, stalled: 0 };
+    for (const job of jobs) {
+      summary.total++;
+      summary[job.status]++;
+      if (job.status === 'running' && job.stalled) summary.stalled++;
+    }
+    return { jobs, summary, missingJobIds, waitMode, timedOut };
   }
 
   /**
@@ -472,11 +614,40 @@ export class JobStore {
   }
 
   /**
+   * 保留已请求取消但尚未退出的写进程占用，独立于任务终态和历史记录的生命周期。
+   * @param {object} job 正在取消的任务
+   * @param {import('node:child_process').ChildProcess} child 仍在运行的子进程
+   */
+  #holdWriteUntilExit(job, child) {
+    if (job.sandbox !== 'workspace-write' || job.worktree === true) return;
+    const key = this.#writePathKeys.get(job.id) ?? normalizeWritePath(job.cwd);
+    this.#exitingWrites.set(job.id, { key, job });
+
+    /** 进程确已退出或兜底超时时，移除本任务的占用和两个事件监听器。 */
+    const release = () => {
+      clearTimeout(timer);
+      child.off?.('exit', onExit);
+      child.off?.('close', onExit);
+      this.#exitingWrites.delete(job.id);
+    };
+    /** 仅凭事件名不能确认进程已退出，需检查退出码或终止信号。 */
+    const onExit = () => {
+      if (child.exitCode != null || child.signalCode != null) release();
+    };
+    // 异常句柄可能永远不发出退出事件，兜底计时器不应延长服务生命周期。
+    const timer = setTimeout(release, 10_000);
+    timer.unref();
+    child.on?.('exit', onExit);
+    child.on?.('close', onExit);
+  }
+
+  /**
    * 强制取消一个正在运行的任务，并在 Windows 下清理整棵子进程树
    * @param {string} jobId 任务 ID
+   * @param {'cancelled'|'failed'} status 单任务沿用取消状态，批量终止按失败回报
    * @returns {{ cancelled: boolean, job: object|null, message: string }} 取消结果
    */
-  cancelJob(jobId) {
+  cancelJob(jobId, status = 'cancelled') {
     const job = this.jobs.get(jobId);
     if (!job) {
       return { cancelled: false, job: null, message: `未找到任务 ${jobId}` };
@@ -490,7 +661,9 @@ export class JobStore {
     }
 
     const child = this.processes.get(jobId);
-    if (child && child.pid) {
+    if (child?.pid && child.exitCode == null && child.signalCode == null) {
+      // 必须先监听再发信号，防止错过快速退出；任务状态仍按原契约立即更新。
+      this.#holdWriteUntilExit(job, child);
       if (process.platform === 'win32') {
         // Windows 下使用 taskkill /T /F 确保 cmd 包装器与其拉起的 codex 子进程一并终止
         spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
@@ -506,8 +679,23 @@ export class JobStore {
       }
     }
 
-    const updated = this.finishJob(jobId, 'cancelled', { error: '用户主动取消任务' });
+    const updated = this.finishJob(jobId, status, { error: '用户主动取消任务' });
     return { cancelled: true, job: updated, message: `已终止任务 ${jobId}` };
+  }
+
+  /**
+   * 逐条取消仍在运行的任务，保留已结束和未找到的原因。
+   * @param {string[]} jobIds 待取消的任务编号
+   * @returns {object} 逐条结果、取消与跳过计数
+   */
+  cancelJobs(jobIds) {
+    const results = cleanJobIds(jobIds).map((jobId) => {
+      const result = this.cancelJob(jobId, 'failed');
+      const status = result.cancelled ? 'cancelled' : result.job ? 'skipped' : 'not_found';
+      return { jobId, status, ...result };
+    });
+    const cancelledCount = results.filter((item) => item.cancelled).length;
+    return { total: results.length, cancelledCount, skippedCount: results.length - cancelledCount, results };
   }
 
   /**
@@ -569,7 +757,7 @@ export class JobStore {
   }
 
   /**
-   * 查找指定工作目录下最近一条带 conversationId 的任务，供 use_last 返工兜底继承原对话
+   * 查找工作目录内最近的可续聊会话，分组和对话必须来自同一条任务记录。
    * @param {string} cwd 目标工作区路径
    * @returns {object|null} 匹配的任务快照
    */
@@ -577,7 +765,7 @@ export class JobStore {
     const key = normalizeProjectPath(cwd);
     if (!key) return null;
     const matched = this.listJobs().find(
-      (j) => normalizeProjectPath(j.cwd) === key && Boolean(j.conversationId),
+      (j) => normalizeProjectPath(j.cwd) === key && Boolean(j.threadId) && !j.ephemeral,
     );
     return matched || null;
   }
@@ -666,6 +854,39 @@ export class JobStore {
       elapsedSec,
       idleSec,
     };
+  }
+
+  /**
+   * 按创建时间倒序查询指定分组，空组名不会匹配未分组的历史任务。
+   * @param {string} groupId 分组标识
+   * @param {number} limit 返回条数上限
+   * @returns {object[]} 匹配的任务快照
+   */
+  listJobsByGroup(groupId, limit = MAX_STORED_JOBS) {
+    const key = String(groupId || '').trim().slice(0, 80);
+    if (!key) return [];
+    return [...this.jobs.values()].filter((job) => job.groupId === key)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, limit).map((job) => this.getJob(job.id));
+  }
+
+  /**
+   * 检查真实工作目录中正在运行或取消后仍在退出的未隔离写任务。
+   * @param {string} cwd 待写入的工作目录
+   * @returns {object|null} 冲突任务的快照，未命中时返回空值
+   */
+  findConflictingWriteJob(cwd) {
+    const key = normalizeWritePath(cwd);
+    for (const job of this.jobs.values()) {
+      const jobKey = this.#writePathKeys.get(job.id) ?? normalizeWritePath(job.cwd);
+      if (job.status === 'running' && job.sandbox === 'workspace-write' &&
+          job.worktree !== true && jobKey === key) return this.getJob(job.id);
+    }
+    // 历史记录可以先被删除或裁剪，不能因此提前放行下一次写入。
+    for (const pending of this.#exitingWrites.values()) {
+      if (pending.key === key) return this.getJob(pending.job.id) ?? structuredClone(pending.job);
+    }
+    return null;
   }
 
   /**

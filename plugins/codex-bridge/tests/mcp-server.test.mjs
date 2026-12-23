@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { spawn, spawnSync } from 'node:child_process';
+import childProcess, { spawn, spawnSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -20,7 +22,7 @@ import {
   validateSafeToken,
 } from '../server/codex-runner.mjs';
 import { readCodexProfile } from '../server/codex-account.mjs';
-import { JobStore, normalizeProjectPath } from '../server/job-store.mjs';
+import { JobStore, normalizeProjectPath, normalizeWritePath } from '../server/job-store.mjs';
 import { listAvailableSkills, resolveSkillsPromptBlock } from '../server/skill-resolver.mjs';
 import {
   hasCodexGlobalAgentsMd,
@@ -85,8 +87,18 @@ if (args[0] === 'app-server') {
   } else if (args[0] === 'review') {
     console.log('审查结束');
   } else {
-    console.log(JSON.stringify({ type: 'thread.started', thread_id: 'test-thread' }));
+    // 为同一目录的不同会话生成可区分的线程号，便于核对返工继承来源。
+    const thread = prompt.startsWith('thread-') ? prompt : 'test-thread';
+    console.log(JSON.stringify({ type: 'thread.started', thread_id: thread }));
     if (prompt === 'slow') await new Promise((resolve) => setTimeout(resolve, 1600));
+    // 测试端通过同名文件放行任务，避免依赖机器速度猜测并发完成顺序。
+    if (prompt.startsWith('hold-')) {
+      const deadline = Date.now() + 15000;
+      while (!fs.existsSync(path.join(home, prompt))) {
+        if (Date.now() > deadline) throw new Error('测试未释放任务');
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
     console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '完成-' + prompt } }));
   }
 }
@@ -113,7 +125,7 @@ function readFixtureCalls(dir) {
  * 启动一个隔离数据目录的 MCP Server 测试客户端
  * @param {string} dataDir 临时数据目录
  * @param {object} env 覆盖子进程环境变量，以便使用隔离的 CLI
- * @returns {{ request: (method: string, params?: object) => Promise<any>, close: () => void }} 客户端句柄
+ * @returns {object} 提供请求、立即关闭和等待子进程退出的客户端句柄
  */
 function createMcpTestClient(dataDir, env = {}) {
   const child = spawn(process.execPath, [SERVER_ENTRY, `--data-dir=${dataDir}`], {
@@ -156,7 +168,25 @@ function createMcpTestClient(dataDir, env = {}) {
     child.kill();
   };
 
-  return { request, close };
+  /**
+   * 关闭输入并等待服务及其子进程释放工作目录。
+   * Windows 上 taskkill 与目标进程均可能晚于取消响应退出。
+   * @returns {Promise<void>} 服务退出后完成
+   */
+  async function drain() {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise((resolve) => child.once('close', resolve));
+    child.stdin.end();
+    const timer = setTimeout(close, 20000);
+    try {
+      await exited;
+    } finally {
+      clearTimeout(timer);
+      rl.close();
+    }
+  }
+
+  return { request, close, drain };
 }
 
 /**
@@ -167,8 +197,9 @@ function createMcpTestClient(dataDir, env = {}) {
 function createRuntimeFixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-runtime-'));
   const client = createMcpTestClient(dir, createFixtureCli(dir));
-  t.after(() => {
-    client.close();
+  t.after(async () => {
+    // 确保异步终止已完成，再删除 CLI 替身所在的临时工作目录。
+    await client.drain();
     fs.rmSync(dir, { recursive: true, force: true });
   });
   /**
@@ -346,6 +377,343 @@ test('显式后台或零等待立即返回，不误标为超时交接', async (t
     const done = await call('codex_job_status', { job_id: data.job_id, wait_sec: 5 });
     assert.equal(done.structuredContent.job.status, 'completed');
   }
+});
+
+test('分组和阶段落盘并展示在指挥台，返工继承分组且可显式覆盖', async (t) => {
+  const { dir, call } = createRuntimeFixture(t);
+  const first = (await call('codex_exec', { prompt: 'read', group_id: ' 项目/auth ', phase: ' discover ' })).structuredContent.job;
+  const fix = (await call('codex_resume', { prompt: 'fix', thread_id: first.threadId, phase: 'rework' })).structuredContent.job;
+  const last = (await call('codex_resume', { prompt: 'again', use_last: true })).structuredContent.job;
+  const moved = (await call('codex_resume', { prompt: 'move', thread_id: first.threadId, group_id: 'other' })).structuredContent.job;
+  const review = (await call('codex_review', { group_id: '项目/auth', phase: 'check' })).structuredContent.job;
+  const disk = new JobStore(dir);
+  assert.deepEqual(disk.listJobsByGroup('项目/auth', 2).map((j) => j.id), [review.id, last.id]);
+  const state = await call('app_get_dashboard_state', {
+    summary_only: true, selected_job_id: review.id, include_profile: false, include_skills: false,
+  });
+  for (const [job, group, phase] of [[first, '项目/auth', 'discover'], [fix, '项目/auth', 'rework'],
+    [last, '项目/auth', ''], [moved, 'other', ''], [review, '项目/auth', 'check']]) {
+    const displayed = state.structuredContent.jobs.find((j) => j.id === job.id);
+    assert.equal(Boolean(displayed.isSummary), job !== review);
+    for (const current of [job, displayed, disk.getJob(job.id)]) {
+      assert.deepEqual([current.groupId, current.phase], [group, phase]);
+    }
+  }
+});
+
+test('按组 any 首次完成即唤醒，重复等待不空转，按列表 all 等到全部结束', async (t) => {
+  const { dir, call } = createRuntimeFixture(t);
+  const ids = [];
+  for (const prompt of ['hold-a', 'hold-b', 'hold-c']) {
+    const result = await call('codex_exec', { group_id: 'batch', background: true, prompt });
+    ids.push(result.structuredContent.job_id);
+  }
+  const first = call('codex_job_status', { group_id: 'batch', wait_sec: 5 });
+  // 同一连接上的列表响应保证上条等待请求已经注册。
+  await call('codex_job_status', {});
+  fs.writeFileSync(path.join(dir, 'hold-a'), '');
+  const data = (await first).structuredContent;
+  assert.equal(data.waitMode, 'any');
+  assert.equal(data.timedOut, false);
+  assert.equal(data.summary.running, 2);
+  assert.equal(data.summary.completed, 1);
+  assert.equal(data.jobs.find((j) => j.id === ids[0]).ackedStatus, 'completed');
+  for (const selector of [{ group_id: 'batch' }, { job_ids: ids }]) {
+    const next = await call('codex_job_status', { ...selector, wait_sec: 0.06, wait_mode: 'any' });
+    assert.equal(next.structuredContent.timedOut, true);
+  }
+  const all = call('codex_job_status', {
+    job_ids: [...ids, ids[0], ' ', 'missing'], wait_mode: 'all', wait_sec: 5,
+  });
+  await call('codex_job_status', {});
+  fs.writeFileSync(path.join(dir, 'hold-b'), '');
+  const partial = await call('codex_job_status', { group_id: 'batch', wait_mode: 'all', wait_sec: 0.1 });
+  assert.equal(partial.structuredContent.timedOut, true);
+  fs.writeFileSync(path.join(dir, 'hold-c'), '');
+  const result = (await all).structuredContent;
+  assert.equal(result.timedOut, false);
+  assert.equal(result.summary.completed, 3);
+  assert.deepEqual(result.missingJobIds, ['missing']);
+  assert.deepEqual(result.jobs.map((job) => job.id), ids);
+  assert.ok(result.jobs.every((job) => job.ackedStatus === 'completed'));
+  const subset = await call('codex_job_status', { group_id: 'batch', job_ids: [ids[1], 'missing'] });
+  assert.deepEqual(subset.structuredContent.jobs.map((job) => job.id), [ids[1]]);
+});
+
+test('新停滞只唤醒 any，all 继续等待，超时和完成后清理全部回调', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-wait-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new JobStore(dir);
+  const ids = [store.createJob({}).id, store.createJob({}).id];
+  store.markStalled(ids[0], 90);
+  assert.equal((await store.waitForJobs(ids, 0.03)).timedOut, true);
+  assert.equal(store.waiters.size, 0);
+  const all = store.waitForJobs(ids, 2, 'all');
+  const any = store.waitForJobs(ids, 2);
+  store.touchActivity(ids[0]);
+  store.markStalled(ids[0], 90);
+  const stalled = await any;
+  assert.equal(stalled.timedOut, false);
+  assert.equal(stalled.summary.stalled, 1);
+  assert.equal(store.waiters.get(ids[0]).size, 1);
+  assert.equal(store.ackJobsNotifications(ids)[0].ackedStallCount, 2);
+  store.finishJob(ids[1], 'completed');
+  store.finishJob(ids[0], 'failed');
+  const finished = await all;
+  assert.equal(finished.timedOut, false);
+  assert.equal(finished.summary.failed, 1);
+  assert.equal(store.waiters.size, 0);
+});
+
+test('批量取消只向运行中的目标进程发送一次终止请求，Windows 同时指定整棵进程树', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-cancel-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new JobStore(dir);
+  const ids = [store.createJob({}).id, store.createJob({}).id, store.createJob({}).id];
+  const killed = [];
+  store.finishJob(ids[2], 'completed');
+  // 只检查系统调用参数，不对机器上的真实进程执行终止操作。
+  const mockSpawn = t.mock.method(childProcess, 'spawn', () => ({}));
+  syncBuiltinESMExports();
+  try {
+    for (const [i, id] of ids.entries()) {
+      store.attachProcess(id, { pid: 900001 + i, kill: (signal) => killed.push([i, signal]) });
+    }
+    store.cancelJobs([...ids, ids[0], 'missing']);
+    if (process.platform === 'win32') {
+      assert.deepEqual(mockSpawn.mock.calls.map((c) => c.arguments.slice(0, 2)), [
+        ['taskkill', ['/PID', '900001', '/T', '/F']], ['taskkill', ['/PID', '900002', '/T', '/F']],
+      ]);
+    } else {
+      assert.deepEqual(killed, [[0, 'SIGTERM'], [1, 'SIGTERM']]);
+    }
+  } finally {
+    mockSpawn.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('按组取消只终止运行中任务，按列表报告跳过与缺失，单任务仍为 cancelled', async (t) => {
+  const { dir, call } = createRuntimeFixture(t);
+  const done = (await call('codex_exec', { prompt: 'fast', group_id: 'stop' })).structuredContent.job_id;
+  const ids = [];
+  for (const group_id of ['stop', 'stop', 'keep', 'keep']) {
+    const job = await call('codex_exec', { group_id, prompt: 'hold-stop', background: true });
+    ids.push(job.structuredContent.job_id);
+  }
+  for (const args of [{}, { group_id: '  ' }, { job_ids: [] }, { group_id: 'stop', job_id: ids[0] }]) {
+    assert.equal((await call('codex_job_cancel', args)).isError, true);
+  }
+  const batch = (await call('codex_job_cancel', { group_id: 'stop' })).structuredContent;
+  assert.deepEqual([batch.groupId, batch.total, batch.cancelledCount, batch.skippedCount], ['stop', 3, 2, 1]);
+  assert.equal(batch.results.find((item) => item.jobId === done).status, 'skipped');
+  const jobs = (await call('codex_job_status', { job_ids: [done, ...ids] })).structuredContent.jobs;
+  assert.deepEqual(jobs.map((j) => j.status), ['completed', 'failed', 'failed', 'running', 'running']);
+  const list = await call('codex_job_cancel', { job_ids: [ids[2], ids[2], done, 'unknown'] });
+  assert.deepEqual(list.structuredContent.results.map((r) => r.status), ['cancelled', 'skipped', 'not_found']);
+  const single = (await call('codex_job_cancel', { job_id: ids[3] })).structuredContent;
+  assert.equal(single.cancelled, true);
+  assert.equal(single.job.status, 'cancelled');
+  // 受限 Windows 环境可能拒绝 taskkill，断言结束后主动放行残留的 CLI 替身。
+  fs.writeFileSync(path.join(dir, 'hold-stop'), '');
+});
+
+test('同目录同时派发只启动一个写任务，显式放行、只读、审查和隔离写入可并发', async (t) => {
+  const { dir, call } = createRuntimeFixture(t);
+  const write = { prompt: 'hold-write', sandbox: 'workspace-write', background: true, group_id: 'writes' };
+  const alias = (process.platform === 'win32' ? dir.toUpperCase().replaceAll('\\', '/') : dir) + '/';
+  const [first, second] = await Promise.all([
+    call('codex_exec', write), call('codex_exec', { ...write, cwd: alias }),
+  ]);
+  const id = first.structuredContent.job_id;
+  assert.ok(id);
+  const resume = { prompt: 'fix', thread_id: 'test-thread', cwd: alias };
+  for (const conflict of [second, await call('codex_resume', resume)]) {
+    assert.equal(conflict.isError, true);
+    assert.equal(conflict.structuredContent.error, 'CONCURRENT_WRITE_CONFLICT');
+    assert.equal(conflict.structuredContent.conflictJobId, id);
+    assert.equal(conflict.structuredContent.conflictGroupId, 'writes');
+    assert.match(conflict.content[0].text, /等待.*worktree: true.*read-only/);
+  }
+  assert.equal((await call('codex_job_status', {})).structuredContent.jobs.length, 1);
+  // 保持原任务运行，逐一验证每种允许并发的请求确实启动并完成。
+  for (const [name, args] of [
+    ['codex_exec', { sandbox: 'workspace-write', allow_concurrent_write: true }],
+    ['codex_resume', { ...resume, allow_concurrent_write: true }],
+    ['codex_exec', { sandbox: 'read-only' }],
+    ['codex_exec', { sandbox: 'workspace-write', worktree: true }],
+    ['codex_review', {}],
+  ]) {
+    const allowed = await call(name, { prompt: 'fast', ...args });
+    assert.equal(allowed.structuredContent.job?.status, 'completed', allowed.content[0].text);
+  }
+  fs.writeFileSync(path.join(dir, 'hold-write'), '');
+  const result = await call('codex_job_status', { group_id: 'writes', wait_mode: 'all', wait_sec: 5 });
+  assert.equal(result.structuredContent.summary.running, 0);
+  assert.equal(readFixtureCalls(dir).filter((args) => !args.includes('--help')).length, 6);
+});
+
+test('真实目录、点路径、父目录和目录链接共享写入启动锁与运行占用', async (t) => {
+  const { dir, call } = createRuntimeFixture(t);
+  const cwd = path.join(dir, 'project');
+  const link = path.join(dir, 'alias');
+  fs.mkdirSync(path.join(cwd, 'sub'), { recursive: true });
+  fs.symlinkSync(cwd, link, process.platform === 'win32' ? 'junction' : 'dir');
+  // 直接拼接以保留 . 和 ..，避免测试端提前把待测路径折叠。
+  const aliases = [link, cwd + '/.', cwd + '/sub/..'];
+  for (const alias of aliases) assert.equal(normalizeWritePath(alias), normalizeWritePath(cwd));
+  assert.equal(normalizeWritePath(cwd + '/missing/../future'), normalizeProjectPath(path.resolve(cwd, 'future')));
+  const args = { sandbox: 'workspace-write', background: true, prompt: 'hold-realpath' };
+  try {
+    const [first, ...others] = await Promise.all([cwd, ...aliases].map((target) =>
+      call('codex_exec', { ...args, cwd: target })));
+    const id = first.structuredContent.job_id;
+    assert.ok(id);
+    // 建档后再单独请求，验证运行期的冲突检查也使用真实路径。
+    others.push(await call('codex_exec', { ...args, cwd: link }));
+    for (const result of others) {
+      assert.equal(result.structuredContent.error, 'CONCURRENT_WRITE_CONFLICT');
+      assert.equal(result.structuredContent.conflictJobId, id);
+    }
+    assert.equal((await call('codex_job_status', {})).structuredContent.jobs.length, 1);
+  } finally {
+    fs.writeFileSync(path.join(dir, 'hold-realpath'), '');
+  }
+});
+
+test('单次和批量取消保留写入占用，退出码、信号或超时才释放，隔离任务除外', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-exit-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new JobStore(dir);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // 用事件替身控制信号与实际退出之间的间隔，不调用系统命令终止真实进程。
+  const mockSpawn = t.mock.method(childProcess, 'spawn', () => new EventEmitter());
+  syncBuiltinESMExports();
+  try {
+    /**
+     * 创建受控子进程并取消任务，返回用于模拟后续退出事件的句柄与任务号。
+     * @param {object} options 任务沙箱和隔离选项
+     * @param {boolean} batch 是否通过批量入口取消
+     * @returns {object} 进程替身及被取消的任务编号
+     */
+    function cancel(options, batch) {
+      const { id } = store.createJob({ cwd: dir, ...options });
+      const child = Object.assign(new EventEmitter(), {
+        pid: 900001, exitCode: null, signalCode: null, kill: () => true,
+      });
+      store.attachProcess(id, child);
+      if (batch) store.cancelJobs([id]);
+      else store.cancelJob(id);
+      assert.equal(store.getJob(id).status, batch ? 'failed' : 'cancelled');
+      return { child, id };
+    }
+    const single = cancel({}, false);
+    single.child.emit('exit');
+    assert.equal(store.findConflictingWriteJob(dir + '/.').id, single.id);
+    const batch = cancel({}, true);
+    single.child.exitCode = 0;
+    single.child.emit('close');
+    assert.equal(single.child.listenerCount('exit'), 0);
+    assert.equal(store.findConflictingWriteJob(dir).id, batch.id);
+    // 主动删除已结束的历史也不能抹去尚未退出的进程占用。
+    store.deleteJob(batch.id);
+    assert.equal(store.findConflictingWriteJob(dir).id, batch.id);
+    batch.child.signalCode = 'SIGTERM';
+    batch.child.emit('exit');
+    assert.equal(batch.child.listenerCount('close'), 0);
+    assert.equal(store.findConflictingWriteJob(dir), null);
+    const stuck = cancel({}, false);
+    t.mock.timers.tick(9999);
+    assert.equal(store.findConflictingWriteJob(dir).id, stuck.id);
+    t.mock.timers.tick(1);
+    assert.equal(store.findConflictingWriteJob(dir), null);
+    assert.equal(stuck.child.listenerCount('exit') + stuck.child.listenerCount('close'), 0);
+    cancel({ sandbox: 'read-only' }, true);
+    cancel({ worktree: true }, false);
+    assert.equal(store.findConflictingWriteJob(dir), null);
+  } finally {
+    mockSpawn.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('resume 省略线程、空白线程或显式 use_last 时与 CLI 一致继承同一会话', async (t) => {
+  const { dir, call } = createRuntimeFixture(t);
+  for (const name of ['old', 'new']) {
+    await call('codex_exec', {
+      prompt: 'thread-' + name, group_id: name, conversation_id: 'conv-' + name,
+      conversation_title: 'title-' + name, project_name: 'project-' + name,
+    });
+  }
+  for (const args of [{}, { thread_id: '   ' }, { thread_id: 'thread-old', use_last: true },
+    { thread_id: 'thread-old', use_last: false }]) {
+    const useLast = args.use_last !== false;
+    const name = useLast ? 'new' : 'old';
+    const result = await call('codex_resume', { ...args, prompt: 'thread-' + name });
+    const job = result.structuredContent.job;
+    assert.deepEqual([job.groupId, job.conversationId, job.conversationTitle, job.projectName],
+      [name, 'conv-' + name, 'title-' + name, 'project-' + name]);
+    assert.deepEqual(readFixtureCalls(dir).at(-1).slice(-2), [useLast ? '--last' : 'thread-old', '-']);
+  }
+  // 最新线程未绑定对话时，不应把旧线程的对话与新线程的组拼在一起。
+  await call('codex_exec', { prompt: 'thread-unbound', group_id: 'unbound' });
+  const last = (await call('codex_resume', { prompt: 'again' })).structuredContent.job;
+  assert.deepEqual([last.groupId, last.conversationId], ['unbound', '']);
+});
+
+test('超过 50 条历史时，单任务与联合等待都能取得被裁剪任务的终态和确认快照', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-retention-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new JobStore(dir);
+  const old = store.createJob({}).id;
+  const single = store.waitForJob(old, 10);
+  const batch = store.waitForJobs([old], 10, 'all', true);
+  // 让该任务跌出历史窗口，再完成它，模拟长期运行的后台任务。
+  for (let i = 0; i < 51; i++) store.createJob({ sandbox: 'read-only' });
+  assert.ok(!store.listJobs().some((job) => job.id === old));
+  store.finishJob(old, 'completed', { lastMessage: '长任务完成' });
+  assert.equal((await single).lastMessage, '长任务完成');
+  const result = await batch;
+  assert.deepEqual(result.missingJobIds, []);
+  assert.equal(result.jobs[0].ackedStatus, 'completed');
+  assert.equal(result.summary.completed, 1);
+  assert.equal(store.waiters.size, 0);
+  assert.equal(store.getJob(old), null);
+  assert.equal(JSON.parse(fs.readFileSync(store.filePath, 'utf8')).length, 50);
+});
+
+test('批量状态的文本、明细与统计使用 ACK 时的最终快照', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-summary-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // 只在隔离服务进程中模拟确认前一刻的状态变化，稳定复现旧版先汇总后确认的竞态。
+  const script = `
+    import { JobStore } from './server/job-store.mjs';
+    const ack = JobStore.prototype.ackJobsNotifications;
+    /** 在批量确认前令指定任务进入终态和停滞，返回真实的已读快照。 */
+    JobStore.prototype.ackJobsNotifications = function (ids) {
+      this.finishJob(ids[0], 'completed');
+      this.markStalled(ids[1], 90);
+      return ack.call(this, ids);
+    };
+    const wait = JobStore.prototype.waitForJobs;
+    /** 为本次等待创建两个运行中的目标，返回原始等待结果。 */
+    JobStore.prototype.waitForJobs = function (ids, ...args) {
+      return wait.call(this, ids.map(() => this.createJob({}).id), ...args);
+    };
+    await import('./server/index.mjs');
+  `;
+  const response = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: PLUGIN_ROOT, env: { ...process.env, CODEX_BRIDGE_DATA_DIR: dir },
+    encoding: 'utf8', timeout: 10000, windowsHide: true,
+    input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'codex_job_status', arguments: { job_ids: ['a', 'b'] } } }) + '\n',
+  });
+  assert.equal(response.status, 0, response.stderr);
+  const { result } = JSON.parse(response.stdout);
+  const { jobs, summary } = result.structuredContent;
+  assert.deepEqual(jobs.map((job) => job.ackedStatus), ['completed', 'stalled']);
+  assert.deepEqual(summary, { total: 2, running: 1, completed: 1, failed: 0, cancelled: 0, stalled: 1 });
+  assert.match(result.content[0].text, /running 1，completed 1，failed 0，cancelled 0，stalled 1/);
 });
 
 test('parseCodexJsonlLine 应准确提取 threadId、命令执行、改动文件与最终回复', () => {
@@ -1223,6 +1591,8 @@ test('v0.2.0 ConfigStore 与 JobStore 向后兼容及心跳/停滞唤醒测试',
     );
     const jobStore = new JobStore(tmpDir);
     const legacy = jobStore.getJob('job_legacy_1');
+    assert.equal(legacy.groupId, '');
+    assert.equal(legacy.phase, '');
     assert.equal(legacy.lastEventAt, '2026-11-01T00:01:00.000Z');
     assert.equal(legacy.stalled, false);
     assert.equal(legacy.stallCount, 0);

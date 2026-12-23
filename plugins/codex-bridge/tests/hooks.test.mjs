@@ -138,6 +138,40 @@ test('codex_job_status 只确认指定任务，列表查询保留未读状态', 
   assert.deepEqual(invoke(dir, pre), {});
 });
 
+test('按组和按列表批量读取后，PreInvocation 仅提醒未命中的任务', (t) => {
+  const dir = createDataDir(t);
+  const store = new JobStore(dir);
+  const ids = [];
+  for (const groupId of ['a', 'a', 'b', 'b']) {
+    const { id } = store.createJob({ conversationId: 'conv-1', groupId });
+    store.finishJob(id, ids.length % 2 ? 'failed' : 'completed');
+    ids.push(id);
+  }
+  for (const args of [{ group_id: 'a' }, { job_ids: ids.slice(2) }]) {
+    // 清除节流游标，确保静默源于真实 MCP 请求写入的已读标记。
+    fs.rmSync(path.join(dir, 'hook-state.json'), { force: true });
+    const response = spawnSync(process.execPath, ['server/index.mjs', '--data-dir=' + dir], {
+      cwd: root, encoding: 'utf8', timeout: 10000, windowsHide: true,
+      input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'codex_job_status', arguments: args } }) + '\n',
+    });
+    assert.equal(response.status, 0, response.stderr);
+    const { jobs } = JSON.parse(response.stdout).result.structuredContent;
+    assert.equal(jobs.length, 2);
+    const saved = new JobStore(dir);
+    for (const job of jobs) {
+      assert.equal(job.ackedStatus, job.status);
+      assert.equal(saved.getJob(job.id).ackedStatus, job.status);
+    }
+    const reminder = invoke(dir, pre);
+    if (args.group_id) {
+      for (const [index, id] of ids.entries()) assert.equal(JSON.stringify(reminder).includes(id), index >= 2);
+    } else {
+      assert.deepEqual(reminder, {});
+    }
+  }
+});
+
 test('Stop 仅在正常停机时为本对话每个运行中任务兜底一次', (t) => {
   const dir = createDataDir(t);
   const store = new JobStore(dir);
