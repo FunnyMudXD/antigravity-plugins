@@ -54,6 +54,9 @@ export class JobStore {
   /** 按任务分别保留退出中的写入占用，避免同目录多个写进程互相释放。 */
   #exitingWrites = new Map();
 
+  /** 长连接只能按轮次控制，不能把共享子进程交给单个任务终止。 */
+  #turnControls = new Map();
+
   /** 联合等待期间钉住全部已命中任务（含先完成任务），避免历史裁剪导致误报缺失。 */
   #pinnedJobs = new Map();
 
@@ -94,6 +97,10 @@ export class JobStore {
     const idleTimeout = Number(item.idleTimeoutSec);
     return {
       ...item,
+      engine: item.engine === 'app-server' ? 'app-server' : 'exec',
+      engineFallback: item.engineFallback === true,
+      turnId: String(item.turnId || ''),
+      parentThreadId: String(item.parentThreadId || ''),
       groupId: String(item.groupId || '').trim().slice(0, 80),
       phase: String(item.phase || '').trim().slice(0, 60),
       slimRuntime: item.slimRuntime === true,
@@ -126,11 +133,13 @@ export class JobStore {
       for (const rawItem of list) {
         if (!rawItem || !rawItem.id) continue;
         const item = this.#normalizeJobFields(rawItem);
+        if (!Object.hasOwn(rawItem, 'engine')) migrated = true;
         // 必须检查原始字段，显式空字符串代表新版未读任务，重启中断也应保留提醒。
         if (!Object.hasOwn(rawItem, 'ackedStatus') && ['completed', 'failed'].includes(item.status)) {
           item.ackedStatus = item.status;
           migrated = true;
         } else if (item.status === 'running') {
+          migrated = true;
           item.status = 'failed';
           item.stalled = false;
           item.error = item.error || 'MCP Server 重启导致该任务中断';
@@ -194,6 +203,10 @@ export class JobStore {
       groupId: String(params.groupId ?? metadata?.groupId ?? '').trim().slice(0, 80),
       phase: String(params.phase ?? metadata?.phase ?? '').trim().slice(0, 60),
       kind: params.kind || 'exec',
+      engine: params.engine === 'app-server' ? 'app-server' : 'exec',
+      engineFallback: params.engineFallback === true,
+      turnId: params.turnId || '',
+      parentThreadId: params.parentThreadId || '',
       source: params.source || 'model',
       status: 'running',
       prompt: params.prompt || '',
@@ -266,7 +279,8 @@ export class JobStore {
       ],
     };
     this.jobs.set(id, job);
-    if (job.sandbox === 'workspace-write' && job.worktree !== true && job.cwd) {
+    // 长连接持有实际工作树路径，旧版 exec 的 cwd 仍指向原仓库，不能误锁主目录。
+    if (job.sandbox === 'workspace-write' && (!job.worktree || job.engine === 'app-server') && job.cwd) {
       this.#writePathKeys.set(id, normalizeWritePath(job.cwd));
     }
     this.#persist();
@@ -332,6 +346,16 @@ export class JobStore {
    */
   attachProcess(jobId, child) {
     this.processes.set(jobId, child);
+  }
+
+  /** 为指定任务编号注册本轮的纠偏和中断回调，仅保存在内存中。 */
+  attachTurn(jobId, control) {
+    this.#turnControls.set(jobId, control);
+  }
+
+  /** 根据任务编号返回仍有效的轮次控制句柄。 */
+  getTurnControl(jobId) {
+    return this.#turnControls.get(jobId);
   }
 
   /**
@@ -410,6 +434,8 @@ export class JobStore {
     if (type !== 'stall') {
       this.touchActivity(jobId);
     }
+    // 控制操作及降级告警需要立即可审计，不能依赖下一条消息或正常退出。
+    if (type === 'steer' || type === 'warning') this.#persist();
   }
 
   /**
@@ -421,6 +447,7 @@ export class JobStore {
     const job = this.jobs.get(jobId);
     if (!job) return;
     if (patch.threadId) job.threadId = patch.threadId;
+    if (patch.turnId) job.turnId = patch.turnId;
     if (patch.lastMessage !== undefined) job.lastMessage = patch.lastMessage;
     if (patch.error !== undefined) job.error = patch.error;
     if (Array.isArray(patch.changedFiles)) {
@@ -432,6 +459,8 @@ export class JobStore {
       job.commandsRun = Array.from(merged);
     }
     this.touchActivity(jobId);
+    // 后台任务的会话标识需要立即可见，流式文本仍在收尾时统一落盘。
+    if (patch.turnId || patch.threadId) this.#persist();
   }
 
   /**
@@ -471,6 +500,7 @@ export class JobStore {
     if (details.postFileMtimes && job.checkpoint) {
       job.checkpoint.postFileMtimes = details.postFileMtimes;
     }
+    if (details.rollbackBlocked) job.rollbackBlocked = details.rollbackBlocked;
     this.appendEvent(jobId, {
       type: 'lifecycle',
       title:
@@ -482,6 +512,8 @@ export class JobStore {
       detail: details.error || `退出码: ${job.exitCode ?? '-'}`,
     });
     this.detachProcess(jobId);
+    this.#turnControls.delete(jobId);
+    this.#writePathKeys.delete(jobId);
     this.#persist();
     this.#notifyWaiters(jobId);
     return this.getJob(jobId);
@@ -642,10 +674,10 @@ export class JobStore {
   }
 
   /**
-   * 强制取消一个正在运行的任务，并在 Windows 下清理整棵子进程树
+   * 共享进程按轮次软中断，独立进程沿用同步终止逻辑。
    * @param {string} jobId 任务 ID
    * @param {'cancelled'|'failed'} status 单任务沿用取消状态，批量终止按失败回报
-   * @returns {{ cancelled: boolean, job: object|null, message: string }} 取消结果
+   * @returns {object|Promise<object>} 取消结果，软中断需要等待确认
    */
   cancelJob(jobId, status = 'cancelled') {
     const job = this.jobs.get(jobId);
@@ -660,6 +692,8 @@ export class JobStore {
       };
     }
 
+    const control = this.#turnControls.get(jobId);
+    if (control) return control.cancel(status);
     const child = this.processes.get(jobId);
     if (child?.pid && child.exitCode == null && child.signalCode == null) {
       // 必须先监听再发信号，防止错过快速退出；任务状态仍按原契约立即更新。
@@ -686,16 +720,20 @@ export class JobStore {
   /**
    * 逐条取消仍在运行的任务，保留已结束和未找到的原因。
    * @param {string[]} jobIds 待取消的任务编号
-   * @returns {object} 逐条结果、取消与跳过计数
+   * @returns {object|Promise<object>} 逐条结果、取消与跳过计数，纯独立进程仍同步返回
    */
   cancelJobs(jobIds) {
-    const results = cleanJobIds(jobIds).map((jobId) => {
-      const result = this.cancelJob(jobId, 'failed');
-      const status = result.cancelled ? 'cancelled' : result.job ? 'skipped' : 'not_found';
-      return { jobId, status, ...result };
-    });
-    const cancelledCount = results.filter((item) => item.cancelled).length;
-    return { total: results.length, cancelledCount, skippedCount: results.length - cancelledCount, results };
+    const ids = cleanJobIds(jobIds);
+    const pending = ids.map((id) => this.cancelJob(id, 'failed'));
+    /** 按原请求顺序汇总各个中断结果，返回批量计数和明细。 */
+    function summarize(responses) {
+      const results = responses.map((result, i) => ({
+        jobId: ids[i], status: result.cancelled ? 'cancelled' : result.job ? 'skipped' : 'not_found', ...result,
+      }));
+      const cancelledCount = results.filter((item) => item.cancelled).length;
+      return { total: results.length, cancelledCount, skippedCount: results.length - cancelledCount, results };
+    }
+    return pending.some((result) => result instanceof Promise) ? Promise.all(pending).then(summarize) : summarize(pending);
   }
 
   /**
@@ -756,6 +794,14 @@ export class JobStore {
     return matched || null;
   }
 
+  /** 检查指定线程的全部已知记录，返回是否存在临时父会话，避免复制大量历史消息。 */
+  isEphemeralThread(threadId) {
+    for (const job of this.jobs.values()) {
+      if (job.threadId === threadId && job.ephemeral) return true;
+    }
+    return false;
+  }
+
   /**
    * 查找工作目录内最近的可续聊会话，分组和对话必须来自同一条任务记录。
    * @param {string} cwd 目标工作区路径
@@ -765,7 +811,9 @@ export class JobStore {
     const key = normalizeProjectPath(cwd);
     if (!key) return null;
     const matched = this.listJobs().find(
-      (j) => normalizeProjectPath(j.cwd) === key && Boolean(j.threadId) && !j.ephemeral,
+      (j) => normalizeProjectPath(j.cwd) === key && Boolean(j.threadId) && !j.ephemeral &&
+        // 旧记录可能在打开会话前就存入请求编号，失败且没有轮次凭据时不能作为最近会话。
+        (j.kind !== 'resume' || j.status === 'completed' || Boolean(j.turnId)),
     );
     return matched || null;
   }
@@ -871,7 +919,7 @@ export class JobStore {
   }
 
   /**
-   * 检查真实工作目录中正在运行或取消后仍在退出的未隔离写任务。
+   * 检查真实写入目录中正在运行或等待进程退出的任务，包含已知实际目录的独立工作树。
    * @param {string} cwd 待写入的工作目录
    * @returns {object|null} 冲突任务的快照，未命中时返回空值
    */
@@ -880,7 +928,7 @@ export class JobStore {
     for (const job of this.jobs.values()) {
       const jobKey = this.#writePathKeys.get(job.id) ?? normalizeWritePath(job.cwd);
       if (job.status === 'running' && job.sandbox === 'workspace-write' &&
-          job.worktree !== true && jobKey === key) return this.getJob(job.id);
+          (!job.worktree || job.engine === 'app-server') && jobKey === key) return this.getJob(job.id);
     }
     // 历史记录可以先被删除或裁剪，不能因此提前放行下一次写入。
     for (const pending of this.#exitingWrites.values()) {

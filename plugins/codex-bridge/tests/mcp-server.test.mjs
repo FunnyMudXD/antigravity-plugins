@@ -5,6 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
+import { AppServerClient } from '../server/app-server-client.mjs';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -56,7 +57,126 @@ import readline from 'node:readline';
 const args = process.argv.slice(2);
 const home = process.env.CODEX_HOME;
 fs.appendFileSync(path.join(home, 'calls.jsonl'), JSON.stringify(args) + '\\n');
-if (args[0] === 'app-server') {
+if (args[0] === 'app-server' && args.includes('--stdio')) {
+  let sequence = 0;
+  const turns = new Map();
+  /** 写入替身发给桥接器的单行协议消息。 */
+  function send(msg) { console.log(JSON.stringify(msg)); }
+  /** 保存收到的协议消息和进程号，供测试验证复用、顺序和参数。 */
+  function log(msg) {
+    fs.appendFileSync(path.join(home, 'rpc.jsonl'), JSON.stringify({ ...msg, pid: process.pid }) + '\\n');
+  }
+  /** 发送指定线程的最终消息及终态，便于模拟不同轮次的交错结束。 */
+  function complete(threadId, text, status = 'completed') {
+    const turnId = turns.get(threadId).id;
+    if (text) send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', text } } });
+    send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status } } });
+  }
+  for await (const line of readline.createInterface({ input: process.stdin })) {
+    const msg = JSON.parse(line);
+    log(msg);
+    const { id, method, params = {} } = msg;
+    const { threadId } = params;
+    const prompt = params.input?.[0].text;
+    if (method === 'initialize') {
+      if (process.env.MOCK_INIT === 'pending') continue;
+      if (process.env.MOCK_INIT === 'exit' || (process.env.MOCK_INIT === 'slim' && args.includes('-c'))) {
+        console.error('模拟启动失败');
+        process.exit(9);
+      }
+      if (process.env.MOCK_INIT === 'reject') send({ id, error: { message: '不支持该协议' } });
+      else send({ id, result: { userAgent: 'fixture' } });
+    } else if (method === 'account/rateLimits/read') {
+      if (process.env.MOCK_RATE_ERROR) send({ id, error: { message: '热查询不可用' } });
+      else send({ id, result: { rateLimits: { primary: { usedPercent: 45 } } } });
+    } else if (method === 'thread/list') {
+      send({ id, result: { data: [{ id: 'external' }] } });
+    } else if (['thread/start', 'thread/resume', 'thread/fork'].includes(method)) {
+      if (threadId === 'missing' || (method === 'thread/resume' && fs.existsSync(path.join(home, 'stale-' + threadId)))) {
+        send({ id, error: { message: 'thread not found' } });
+        continue;
+      }
+      if (params.model === 'reject-open' || params.model === 'dirty-open') {
+        if (params.model === 'dirty-open') fs.writeFileSync(path.join(params.cwd, 'keep.txt'), 'keep');
+        send({ id, error: { message: '拒绝打开会话' } });
+        continue;
+      }
+      const tid = method === 'thread/resume' ? threadId : 'thr-' + process.pid + '-' + ++sequence;
+      send({ id, result: { thread: { id: tid } } });
+    } else if (method === 'turn/start') {
+      if (prompt === '拒绝轮次') {
+        send({ id, error: { message: '本轮无法执行' } });
+        continue;
+      }
+      if (prompt === '崩溃') {
+        console.error('模拟管道崩溃');
+        process.exit(8);
+      }
+      const turnId = 'turn-' + ++sequence;
+      turns.set(threadId, { id: turnId, prompt });
+      // 模拟服务端已经执行写入、仅发出启动通知而丢失启动响应的情况。
+      if (prompt === '启动响应丢失') {
+        send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+        continue;
+      }
+      if (prompt === '等待写入' || prompt === '等待拒绝写入') {
+        fs.writeFileSync(path.join(params.cwd, 'tracked.txt'), 'interrupted');
+      }
+      // 延迟启动响应以覆盖任务已经下发但仍未获得轮次编号的取消窗口。
+      if (prompt === '等待启动') await new Promise((resolve) => setTimeout(resolve, 500));
+      send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
+      if (prompt === '额度') {
+        send({ method: 'account/rateLimits/updated', params: { rateLimits: { primary: { usedPercent: 78 }, planType: 'plus' } } });
+      }
+      if (prompt === '审批') {
+        send({ id: 'approval-' + threadId, method: 'item/commandExecution/requestApproval', params: { threadId, turnId } });
+        continue;
+      }
+      if (prompt.startsWith('等待')) continue;
+      if (prompt === '补丁失败') {
+        for (const status of ['inProgress', 'failed', 'declined']) {
+          const item = { type: 'fileChange', status, changes: [{ path: 'unapplied.txt' }] };
+          send({ method: status === 'inProgress' ? 'item/started' : 'item/completed', params: { threadId, turnId, item } });
+        }
+      }
+      if (prompt === '流式') {
+        for (const delta of ['逐段', '回复']) send({ method: 'item/agentMessage/delta', params: { threadId, turnId, delta } });
+        send({ method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: { last: { totalTokens: 123 } } } });
+        complete(threadId);
+        continue;
+      }
+      if (prompt.endsWith('修改文件')) {
+        fs.writeFileSync(path.join(params.cwd, 'tracked.txt'), 'after');
+        send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'fileChange', status: 'completed', changes: [{ path: 'tracked.txt' }] } } });
+        send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'commandExecution', command: 'git status' } } });
+      }
+      complete(threadId, params.outputSchema ? JSON.stringify({ ok: true }) : '完成-' + prompt);
+    } else if (method === 'turn/steer') {
+      if (prompt === '竞态') {
+        complete(threadId, '原始结果');
+        send({ id, error: { message: 'turn finished' } });
+      } else {
+        send({ id, result: {} });
+        if (prompt === '结束') complete(threadId, '收到-' + turns.get(threadId).prompt);
+      }
+    } else if (method === 'turn/interrupt') {
+      const original = turns.get(threadId).prompt;
+      if (original === '启动响应丢失') {
+        send({ id, error: { message: '尚未确认停止' } });
+        setTimeout(() => complete(threadId, '', 'interrupted'), 450);
+        continue;
+      }
+      if (original === '等待超时') continue;
+      if (original.startsWith('等待拒绝')) send({ id, error: { message: '无法中断' } });
+      else if (original === '等待响应') send({ id, result: {} });
+      else complete(threadId, '', 'interrupted');
+    } else if (!method && msg.error && String(id).startsWith('approval-')) {
+      complete(id.slice(9), '已拒绝');
+    }
+  }
+  log({ method: 'stdin/end' });
+} else if (args[0] === 'app-server') {
+  if (process.env.MOCK_PROBE_ERROR) process.exit(7);
   // 按真实请求顺序应答，协议方法错误时拒绝返回用量。
   for await (const line of readline.createInterface({ input: process.stdin })) {
     const { id, method } = JSON.parse(line);
@@ -194,11 +314,13 @@ function createMcpTestClient(dataDir, env = {}) {
 /**
  * 创建隔离的 MCP 测试环境，退出时关闭服务并回收临时 CLI 和数据目录。
  * @param {object} t 测试上下文
+ * @param {object|null} appEnv 长连接替身配置，省略时固定旧引擎以核对 CLI 参数和调用次数
  * @returns {object} 临时目录和发起工具调用的函数
  */
-function createRuntimeFixture(t) {
+function createRuntimeFixture(t, appEnv = null) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-runtime-'));
-  const client = createMcpTestClient(dir, createFixtureCli(dir));
+  if (!appEnv) new ConfigStore(dir).saveConfig({ engine: 'exec' });
+  const client = createMcpTestClient(dir, { ...createFixtureCli(dir), ...appEnv, TEMP: dir, TMP: dir, TMPDIR: dir });
   t.after(async () => {
     // 确保异步终止已完成，再删除 CLI 替身所在的临时工作目录。
     await client.drain();
@@ -213,11 +335,13 @@ function createRuntimeFixture(t) {
   async function call(name, args) {
     const defaults = ['codex_exec', 'codex_review', 'codex_resume'].includes(name)
       ? { cwd: dir, inject_rules: false, sandbox: 'read-only' } : {};
+    // 普通协议替身位于非仓库目录，仓库护栏用例会显式覆盖或省略该选项。
+    if (appEnv && ['codex_exec', 'codex_resume', 'codex_fork'].includes(name)) defaults.skip_git_repo_check = true;
     const response = await client.request('tools/call', { name, arguments: { ...defaults, ...args } });
     assert.equal(response.error, undefined);
     return response.result;
   }
-  return { dir, call };
+  return { dir, call, drain: client.drain };
 }
 
 test('精简与临时会话共享探测缓存，重置后旧 CLI 使用标准参数', async (t) => {
@@ -244,7 +368,7 @@ test('精简与临时会话共享探测缓存，重置后旧 CLI 使用标准参
   assert.equal(await detectSlimRuntimeSupport(), true);
   resetRuntimeSupportCache();
   const job = await executeCodexTask({
-    cwd: dir, sandbox: 'read-only', prompt: 'legacy', ephemeral: true,
+    cwd: dir, sandbox: 'read-only', prompt: 'legacy', ephemeral: true, engine: 'exec',
   }, new JobStore(dir));
   assert.equal(job.status, 'completed');
   assert.equal(job.slimFallback, true);
@@ -854,7 +978,13 @@ test('MCP Server 协议握手、双入口元数据、UI 资源、配置持久化
     // 2. tools/list 校验双入口与可见性分层
     const toolsRes = await client.request('tools/list');
     const tools = toolsRes.result.tools;
-    assert.equal(tools.length, 12);
+    // 原有 12 个工具保持可用，另有分叉和纠偏两个入口。
+    assert.equal(tools.filter((tool) => !['codex_fork', 'codex_job_steer'].includes(tool.name)).length, 12);
+    assert.equal(tools.length, 14);
+    for (const name of ['codex_fork', 'codex_job_steer']) assert.ok(tools.some((tool) => tool.name === name));
+    for (const name of ['codex_exec', 'codex_resume']) {
+      assert.deepEqual(tools.find((tool) => tool.name === name).inputSchema.properties.engine.enum, ['auto', 'app-server', 'exec']);
+    }
     assert.ok(tools.some((t) => t.name === 'codex_job_rollback'));
 
     const consoleTool = tools.find((t) => t.name === 'open_codex_console');
@@ -1025,6 +1155,603 @@ test('JobStore.waitForJob 应在任务完成时立刻唤醒并返回 gitDiffStat
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('热连接查询失败时先用一次性探测，再回退本地会话快照', async (t) => {
+  for (const probeFailure of ['', '1']) {
+    const { dir, call } = createRuntimeFixture(t, { MOCK_RATE_ERROR: '1', MOCK_PROBE_ERROR: probeFailure });
+    fs.mkdirSync(path.join(dir, 'sessions'));
+    fs.writeFileSync(path.join(dir, 'sessions', 'sample.jsonl'), JSON.stringify({
+      payload: { rate_limits: { primary: { used_percent: 66 } } },
+    }));
+    await call('codex_exec', { prompt: '预热' });
+    const result = await call('app_refresh_usage', {});
+    assert.equal(result.structuredContent.codexProfile.usage.primary.usedPercent, probeFailure ? 66 : 12);
+    assert.equal(readRpc(dir, 'account/rateLimits/read').length, 1);
+    assert.deepEqual(readFixtureCalls(dir).at(-1), ['app-server']);
+  }
+});
+
+test('轮次启动中拒绝提前纠偏，取消等待编号并优先发送中断', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const response = await call('codex_exec', { prompt: '等待启动', background: true });
+  const job_id = response.structuredContent.job_id;
+  await eventually(() => readRpc(dir, 'turn/start').length);
+  const early = await call('codex_job_steer', { job_id, prompt: '过早' });
+  assert.match(early.content[0].text, /没有活跃轮次.*codex_resume/);
+  const cancel = await call('codex_job_cancel', { job_id });
+  const { job } = cancel.structuredContent;
+  assert.equal(job.status, 'cancelled');
+  assert.ok(job.turnId);
+  assert.deepEqual(readRpc(dir, 'turn/interrupt')[0].params, { threadId: job.threadId, turnId: job.turnId });
+});
+
+test('共享连接静默检测可提前唤醒或自动中断，宿主关闭输入时收敛活跃任务', async (t) => {
+  const { dir, call, drain } = createRuntimeFixture(t, {});
+  const active = await activeJob(call, '等待宿主退出');
+  await drain();
+  assert.equal(readRpc(dir, 'stdin/end').length, 1);
+  const stopped = JSON.parse(fs.readFileSync(path.join(dir, 'jobs.json'), 'utf8')).find((job) => job.id === active.id);
+  assert.equal(stopped.status, 'failed');
+  assert.match(stopped.error, /MCP 服务退出/);
+
+  // 直接注入毫秒级阈值，在隔离的替身上验证告警和自动取消两种策略。
+  const original = process.env.CODEX_APP_SERVER_IDLE_MS;
+  process.env.CODEX_APP_SERVER_IDLE_MS = '50';
+  t.after(() => {
+    if (original === undefined) delete process.env.CODEX_APP_SERVER_IDLE_MS;
+    else process.env.CODEX_APP_SERVER_IDLE_MS = original;
+  });
+  const store = new JobStore(dir);
+  const options = {
+    engine: 'app-server', prompt: '等待静默', sandbox: 'read-only', cwd: dir, slimRuntime: false, skipGitRepoCheck: true,
+    _stallCheckIntervalMs: 20, _idleTimeoutMs: 150,
+    /** 用测试目录中的协议替身接收实际启动参数，返回独立的子进程句柄。 */
+    _spawnFn: (args) => spawn(process.execPath, [path.join(dir, 'fixture.mjs'), ...args], {
+      env: { ...process.env, CODEX_HOME: dir }, windowsHide: true,
+    }),
+  };
+  const pending = await executeCodexTask({ ...options, background: true }, store);
+  const stalled = await store.waitForJob(pending.id, 3);
+  assert.equal(stalled.stalled, true);
+  assert.equal(stalled.status, 'running');
+  const failed = await executeCodexTask({ ...options, autoCancelOnStall: true }, store);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error, /静默超过/);
+  assert.equal(store.getJob(pending.id).status, 'running');
+  await store.cancelJob(pending.id);
+  await eventually(() => readRpc(dir, 'stdin/end').length === 2);
+  assert.equal(readRpc(dir, 'turn/interrupt').length, 2);
+});
+
+test('异常退出使并发轮次和待决请求全部失败，保留诊断并释放写锁后可重建', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const a = await activeJob(call, '等待崩溃', { sandbox: 'workspace-write' });
+  const b = await activeJob(call, '等待崩溃');
+  const crashed = await call('codex_exec', { prompt: '崩溃' });
+  assert.equal(crashed.structuredContent.job.status, 'failed');
+  const { jobs } = (await call('codex_job_status', { job_ids: [a.id, b.id], wait_mode: 'all', wait_sec: 2 })).structuredContent;
+  assert.equal(jobs.length, 2);
+  for (const job of jobs) {
+    assert.equal(job.status, 'failed');
+    assert.match(job.error, /连接断开.*模拟管道崩溃/);
+  }
+  const retry = await call('codex_exec', { prompt: '重建', sandbox: 'workspace-write' });
+  assert.equal(retry.structuredContent.job?.status, 'completed', retry.content[0].text);
+  assert.equal(readRpc(dir, 'initialize').length, 2);
+});
+
+test('单次软中断接受结束通知或成功响应，失败及超时本地取消，批量取消保留失败状态', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const other = await activeJob(call, '等待同组', { group_id: 'stop' });
+  for (const prompt of ['等待通知', '等待响应', '等待拒绝', '等待超时']) {
+    const job = await activeJob(call, prompt, { sandbox: 'workspace-write' });
+    const cancel = await call('codex_job_cancel', { job_id: job.id });
+    const result = cancel.structuredContent.job;
+    assert.deepEqual([result.status, result.threadId, result.turnId], ['cancelled', job.threadId, job.turnId]);
+    assert.deepEqual(readRpc(dir, 'turn/interrupt').at(-1).params, { threadId: job.threadId, turnId: job.turnId });
+    if (['等待拒绝', '等待超时'].includes(prompt)) {
+      assert.ok(result.events.some((e) => e.type === 'warning' && /软中断失败/.test(e.title)));
+    }
+  }
+  const last = await activeJob(call, '等待同组写入', { group_id: 'stop', sandbox: 'workspace-write' });
+  const batch = (await call('codex_job_cancel', { group_id: 'stop' })).structuredContent;
+  assert.equal(batch.cancelledCount, 2);
+  assert.ok(batch.results.every((r) => r.job.status === 'failed'));
+  assert.deepEqual(new Set(batch.results.map((r) => r.job.threadId)), new Set([other.threadId, last.threadId]));
+  assert.equal(readRpc(dir, 'turn/interrupt').length, 6);
+  assert.equal(readFixtureCalls(dir).length, 1);
+  const next = await call('codex_exec', { prompt: '写锁已释放', sandbox: 'workspace-write' });
+  assert.equal(next.structuredContent.job.status, 'completed');
+});
+
+test('分叉按两种来源拦截临时父线程，临时子线程附加 excludeTurns，支持同步转后台和写锁放行', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const parent = (await call('codex_exec', { prompt: '父会话' })).structuredContent.job;
+  const source = { thread_id: parent.threadId, prompt: '分叉', sandbox: 'workspace-write', inject_rules: false };
+  const writer = await activeJob(call, '等待并发写', { sandbox: 'workspace-write' });
+  const conflict = await call('codex_fork', source);
+  assert.equal(conflict.structuredContent.error, 'CONCURRENT_WRITE_CONFLICT');
+  assert.equal(conflict.structuredContent.conflictJobId, writer.id);
+  assert.equal(readRpc(dir, 'thread/fork').length, 0);
+  const fork = await call('codex_fork', { ...source, allow_concurrent_write: true, ephemeral: true });
+  const child = fork.structuredContent.job;
+  assert.equal(child?.status, 'completed', fork.content[0].text);
+  assert.notEqual(child.threadId, parent.threadId);
+  assert.deepEqual([child.parentThreadId, child.cwd, child.ephemeral], [parent.threadId, dir, true]);
+  const params = readRpc(dir, 'thread/fork')[0].params;
+  assert.deepEqual([params.threadId, params.ephemeral, params.excludeTurns, params.approvalPolicy], [parent.threadId, true, true, 'never']);
+  for (const selector of [{ job_id: child.id }, { thread_id: child.threadId }]) {
+    const result = await call('codex_fork', { ...selector, prompt: '不允许' });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /临时会话.*rollout.*无法分叉/);
+  }
+  for (const args of [{}, { job_id: parent.id, thread_id: parent.threadId }, { job_id: 'missing' }]) {
+    assert.equal((await call('codex_fork', { ...args, prompt: '非法来源' })).isError, true);
+  }
+  assert.equal(readRpc(dir, 'thread/fork').length, 1);
+  await call('codex_job_cancel', { job_id: writer.id });
+  const pending = await call('codex_fork', { ...source, prompt: '等待交接', group_id: 'fork-group', phase: '验证', sync_wait_sec: 1 });
+  const handed = pending.structuredContent.job;
+  assert.deepEqual([handed.status, handed.handoffToBackground, handed.phase, handed.groupId], ['running', true, '验证', 'fork-group']);
+  assert.equal(readRpc(dir, 'thread/fork').at(-1).params.excludeTurns, undefined);
+  await call('codex_job_cancel', { job_id: handed.id });
+});
+
+test('按任务分叉在真实 Git 工作树内执行，主目录分叉保留规则、原生契约和快照回滚', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const cwd = path.join(dir, 'repo');
+  fs.mkdirSync(path.join(cwd, '.agents', 'rules'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, '.agents', 'rules', 'safety.md'), '---\ntrigger: always_on\n---\n遵循分叉规则。');
+  const file = path.join(cwd, 'tracked.txt');
+  fs.writeFileSync(file, 'before');
+  // 只在临时仓库建立基线，禁止修改调用者的全局 Git 身份或工作树。
+  for (const args of [['init'], ['add', '.'], ['-c', 'user.name=fixture', '-c', 'user.email=test@example.org', 'commit', '-m', 'base']]) {
+    const result = spawnSync('git', args, { cwd, windowsHide: true, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const parent = (await call('codex_exec', { cwd, prompt: '父线程' })).structuredContent.job;
+  const options = { job_id: parent.id, prompt: '修改文件', inject_rules: true, sandbox: 'workspace-write', schema_preset: 'code-change' };
+  const isolated = await call('codex_fork', { ...options, worktree: true });
+  const job = isolated.structuredContent.job;
+  assert.equal(job?.status, 'completed', isolated.content[0].text);
+  assert.notEqual(job.cwd, cwd);
+  assert.equal(job.worktree, true);
+  assert.equal(job.parentThreadId, parent.threadId);
+  assert.equal(fs.readFileSync(path.join(job.cwd, 'tracked.txt'), 'utf8'), 'after');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'before');
+  assert.deepEqual(job.changedFiles, ['tracked.txt']);
+  assert.deepEqual(job.commandsRun, ['git status']);
+  assert.deepEqual(job.structuredResult, { ok: true });
+  assert.match(job.gitDiffStat, /tracked.txt/);
+  const fork = readRpc(dir, 'thread/fork').at(-1).params;
+  const turn = readRpc(dir, 'turn/start').at(-1).params;
+  assert.deepEqual([fork.cwd, turn.cwd, turn.threadId, turn.sandboxPolicy.type], [job.cwd, job.cwd, job.threadId, 'workspaceWrite']);
+  assert.match(turn.input[0].text, /遵循分叉规则/);
+  assert.ok(turn.outputSchema);
+  const direct = (await call('codex_fork', options)).structuredContent.job;
+  assert.equal(direct.cwd, cwd);
+  assert.ok(direct.checkpoint?.headSha);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'after');
+  const rollback = await call('codex_job_rollback', { job_id: direct.id });
+  assert.equal(rollback.structuredContent.rolledBack, true, rollback.content[0].text);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'before');
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'jobs.json'), 'utf8')).find((j) => j.id === job.id);
+  assert.deepEqual([saved.engine, saved.parentThreadId, saved.turnId], ['app-server', parent.threadId, job.turnId]);
+});
+
+/** 读取指定临时目录中已写完的协议行，可按方法名筛选，返回请求序列。 */
+function readRpc(dir, method) {
+  const file = path.join(dir, 'rpc.jsonl');
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split(/\r?\n/).slice(0, -1)
+    .map((line) => JSON.parse(line)).filter((msg) => !method || method === msg.method);
+}
+
+/** 重试读取指定状态，返回首次满足条件的快照，避免按机器速度猜测异步进度。 */
+async function eventually(read) {
+  const deadline = Date.now() + 6000;
+  while (Date.now() < deadline) {
+    const value = await read();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail('未在限定时间内观察到预期状态');
+}
+
+/** 通过工具调用派发可控的后台任务，返回已取得轮次编号的任务快照。 */
+async function activeJob(call, prompt, args = {}) {
+  const response = await call('codex_exec', { background: true, prompt, ...args });
+  assert.ok(response.structuredContent.job_id, response.content[0].text);
+  return eventually(async () => {
+    const result = await call('codex_job_status', { job_id: response.structuredContent.job_id });
+    const { job } = result.structuredContent;
+    assert.equal(job.status, 'running', job.error);
+    return job.turnId && job;
+  });
+}
+
+/** 在测试目录建立包含已跟踪子目录的仓库，返回基线目录和文件路径。 */
+function createEngineRepo(dir) {
+  const root = path.join(dir, 'repo');
+  const cwd = path.join(root, 'packages', 'example');
+  fs.mkdirSync(cwd, { recursive: true });
+  const file = path.join(cwd, 'tracked.txt');
+  fs.writeFileSync(file, 'before');
+  for (const args of [['init'], ['add', '.'], ['-c', 'user.name=fixture', '-c', 'user.email=test@example.org', 'commit', '-m', 'base']]) {
+    const result = spawnSync('git', args, { cwd: root, windowsHide: true, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  return { root, cwd, file };
+}
+
+test('启动响应超时后按实时轮次编号中断，拒绝中断时保留写锁直至收到结束通知', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-start-timeout-'));
+  const previous = process.env.CODEX_APP_SERVER_IDLE_MS;
+  process.env.CODEX_APP_SERVER_IDLE_MS = '80';
+  const env = createFixtureCli(dir);
+  const store = new JobStore(dir);
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_APP_SERVER_IDLE_MS;
+    else process.env.CODEX_APP_SERVER_IDLE_MS = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const job = await executeCodexTask({
+    cwd: dir, engine: 'app-server', prompt: '启动响应丢失', sandbox: 'workspace-write',
+    background: true, skipGitRepoCheck: true, _turnStartTimeoutMs: 300,
+    /** 以真实管道运行隔离替身，仅缩短启动响应的等待时间。 */
+    _spawnFn: (args) => spawn(process.execPath, [path.join(dir, 'fixture.mjs'), ...args], {
+      env: { ...process.env, ...env }, windowsHide: true,
+    }),
+  }, store);
+  const live = await eventually(() => store.getJob(job.id).turnId && store.getJob(job.id));
+  assert.ok(store.getTurnControl(job.id).active());
+  const interrupt = await eventually(() => readRpc(dir, 'turn/interrupt')[0]);
+  assert.deepEqual(interrupt.params, { threadId: live.threadId, turnId: live.turnId });
+  await eventually(() => store.getJob(job.id).events.some((e) => e.title.includes('保留写锁')));
+  assert.equal(store.findConflictingWriteJob(dir).id, job.id);
+  const stopped = await store.waitForJob(job.id, 3);
+  assert.equal(stopped.status, 'failed');
+  assert.match(stopped.error, /turn\/start.*超时/);
+  assert.equal(store.findConflictingWriteJob(dir), null);
+  await eventually(() => readRpc(dir, 'stdin/end').length);
+});
+
+test('精简与标准连接独立握手，同配置并发复用且不会相互覆盖', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const modes = [true, false, false, true];
+  const jobs = await Promise.all(modes.map((slim_runtime, i) => activeJob(call, '等待模式' + i, { slim_runtime })));
+  assert.deepEqual(jobs.map((job) => job.slimRuntime), modes);
+  assert.equal(readRpc(dir, 'initialize').length, 2);
+  assert.deepEqual(readFixtureCalls(dir).map((args) => args.includes('-c')).sort(), [false, true]);
+  const pids = jobs.map((job) => readRpc(dir, 'turn/start').find((rpc) => rpc.params.threadId === job.threadId).pid);
+  assert.equal(pids[0], pids[3]);
+  assert.equal(pids[1], pids[2]);
+  assert.notEqual(pids[0], pids[1]);
+  await call('codex_job_cancel', { job_ids: jobs.map((job) => job.id) });
+});
+
+test('宿主在握手期间关闭时不会重试精简参数或降级启动 exec', async (t) => {
+  const { dir, call, drain } = createRuntimeFixture(t, { MOCK_INIT: 'pending' });
+  const pending = call('codex_exec', { prompt: '不得执行' });
+  await eventually(() => readRpc(dir, 'initialize').length);
+  await drain();
+  assert.match((await pending).content[0].text, /正在关闭/);
+  assert.equal(readFixtureCalls(dir).length, 1);
+  assert.equal(readRpc(dir, 'thread/start').length, 0);
+});
+
+test('长连接在非仓库目录默认拒绝执行、续聊和分叉，只接受明确布尔值放行', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  for (const name of ['codex_exec', 'codex_resume', 'codex_fork']) {
+    for (const skip_git_repo_check of [undefined, false, 'false']) {
+      const rejected = await call(name, { prompt: '仓库检查', cwd: dir, thread_id: 'external', skip_git_repo_check });
+      assert.equal(rejected.isError, true);
+      assert.match(rejected.content[0].text, /Git 仓库.*skip_git_repo_check/);
+    }
+  }
+  assert.equal(readRpc(dir).filter((rpc) => rpc.method?.startsWith('thread/')).length, 0);
+  const allowed = await call('codex_exec', { prompt: '允许', skip_git_repo_check: true });
+  assert.equal(allowed.structuredContent.job.status, 'completed');
+});
+
+test('续聊失败不污染最近线程，本地候选失效时仅 use_last 自动查找服务端会话', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const parent = (await call('codex_exec', { prompt: '可用' })).structuredContent.job;
+  const bad = await call('codex_resume', { thread_id: 'missing', prompt: '无效线程' });
+  assert.equal(bad.structuredContent.job.status, 'failed');
+  assert.equal(bad.structuredContent.job.threadId, '');
+  const last = await call('codex_resume', { use_last: true, prompt: '上次' });
+  assert.equal(last.structuredContent.job.threadId, parent.threadId);
+  assert.equal(readRpc(dir, 'thread/list').length, 0);
+  fs.writeFileSync(path.join(dir, 'stale-' + parent.threadId), '');
+  const recovered = await call('codex_resume', { use_last: true, prompt: '恢复' });
+  assert.equal(recovered.structuredContent.job.threadId, 'external');
+  assert.equal(readRpc(dir, 'thread/list').length, 1);
+  assert.equal(readRpc(dir, 'thread/resume').at(-1).params.threadId, 'external');
+});
+
+test('工作树保留仓库子目录，实际路径阻止并发写入，原目录仍允许写入', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const { cwd } = createEngineRepo(dir);
+  const job = await activeJob(call, '等待隔离', { cwd, sandbox: 'workspace-write', worktree: true });
+  assert.notEqual(job.cwd, cwd);
+  assert.ok(job.cwd.endsWith(path.join('packages', 'example')));
+  assert.equal(readRpc(dir, 'turn/start')[0].params.cwd, job.cwd);
+  for (const name of ['codex_exec', 'codex_resume', 'codex_fork']) {
+    const conflict = await call(name, {
+      prompt: '占用', sandbox: 'workspace-write', worktree: false, thread_id: job.threadId,
+      cwd: name === 'codex_fork' ? undefined : job.cwd,
+    });
+    assert.equal(conflict.structuredContent.error, 'CONCURRENT_WRITE_CONFLICT');
+    assert.equal(conflict.structuredContent.conflictJobId, job.id);
+  }
+  const main = await call('codex_exec', { cwd, prompt: '原目录', sandbox: 'workspace-write' });
+  assert.equal(main.structuredContent.job.status, 'completed');
+  await call('codex_job_cancel', { job_id: job.id });
+  const next = await call('codex_exec', { cwd: job.cwd, prompt: '释放后', sandbox: 'workspace-write' });
+  assert.equal(next.structuredContent.job.status, 'completed');
+});
+
+test('启动前异常只清理干净工作树，缺失子目录、开线程和分叉失败均不残留注册', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const { cwd, root } = createEngineRepo(dir);
+  const missing = path.join(cwd, 'untracked');
+  fs.mkdirSync(missing);
+  const options = { cwd, model: 'reject-open', prompt: '不会运行', worktree: true, thread_id: 'external' };
+  for (const [name, args] of [
+    ['codex_exec', { ...options, cwd: missing }], ['codex_exec', options], ['codex_fork', options],
+    ['codex_exec', { ...options, model: 'normal', prompt: '拒绝轮次' }],
+  ]) {
+    const before = readRpc(dir, 'turn/start').length;
+    const failed = await call(name, args);
+    assert.equal(failed.isError, true);
+    // 只有明确拒绝轮次的用例会收到一次启动请求，其余失败发生在线程打开之前。
+    assert.equal(readRpc(dir, 'turn/start').length - before, args.prompt === '拒绝轮次' ? 1 : 0);
+    if (args.cwd === missing) assert.match(failed.content[0].text, /子目录/);
+    const trees = spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: root, encoding: 'utf8', windowsHide: true });
+    assert.equal(trees.status, 0);
+    assert.equal(trees.stdout.match(/^worktree /gm).length, 1);
+    assert.ok(!fs.readdirSync(dir).some((name) => name.startsWith('codex-bridge-worktree-')));
+  }
+  const dirty = await call('codex_exec', { ...options, model: 'dirty-open' });
+  assert.equal(fs.readFileSync(path.join(dirty.structuredContent.job.cwd, 'keep.txt'), 'utf8'), 'keep');
+  assert.deepEqual(readRpc(dir, 'turn/start').map((rpc) => rpc.params.input[0].text), ['拒绝轮次']);
+});
+
+test('确认中断后采集未上报的 Git 差集与回滚指纹，未确认时禁止自动回滚', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const { cwd, file } = createEngineRepo(dir);
+  for (const prompt of ['等待写入', '等待拒绝写入']) {
+    const running = await activeJob(call, prompt, { cwd, sandbox: 'workspace-write' });
+    const job = (await call('codex_job_cancel', { job_id: running.id })).structuredContent.job;
+    assert.equal(job.status, 'cancelled');
+    if (prompt === '等待写入') {
+      const rel = 'packages/example/tracked.txt';
+      assert.deepEqual(job.changedFiles, [rel]);
+      assert.ok(job.checkpoint.postFileMtimes[rel] > 0);
+      assert.match(job.gitDiffStat, /tracked\.txt/);
+      fs.writeFileSync(file, '手工修改');
+      fs.utimesSync(file, new Date(), new Date(Date.now() + 5000));
+      const blocked = await call('codex_job_rollback', { job_id: job.id });
+      assert.deepEqual(blocked.structuredContent.conflicts, [rel]);
+      assert.equal(fs.readFileSync(file, 'utf8'), '手工修改');
+      const restored = await call('codex_job_rollback', { job_id: job.id, force: true });
+      assert.equal(restored.structuredContent.rolledBack, true);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'before');
+    } else {
+      assert.match(job.rollbackBlocked, /禁止自动回滚/);
+      const result = await call('codex_job_rollback', { job_id: job.id });
+      assert.match(result.structuredContent.message, /无法确认/);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'interrupted');
+    }
+  }
+});
+
+test('硬超时和静默自动中断都等待 Git 差集与回滚指纹落盘', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-interrupt-'));
+  const previous = process.env.CODEX_APP_SERVER_IDLE_MS;
+  const env = createFixtureCli(dir);
+  const store = new JobStore(dir);
+  const { cwd, file } = createEngineRepo(dir);
+  process.env.CODEX_APP_SERVER_IDLE_MS = '100';
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_APP_SERVER_IDLE_MS;
+    else process.env.CODEX_APP_SERVER_IDLE_MS = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  for (const autoCancelOnStall of [false, true]) {
+    const job = await executeCodexTask({
+      cwd, engine: 'app-server', sandbox: 'workspace-write', prompt: '等待写入',
+      autoCancelOnStall, _stallCheckIntervalMs: 25, _idleTimeoutMs: autoCancelOnStall ? 300 : 0,
+      _timeoutMs: autoCancelOnStall ? 5000 : 300,
+      /** 使用临时 CLI 运行真实轮次并写入跟踪文件，不发送文件变动事件。 */
+      _spawnFn: (args) => spawn(process.execPath, [path.join(dir, 'fixture.mjs'), ...args], {
+        env: { ...process.env, ...env }, windowsHide: true,
+      }),
+    }, store);
+    assert.equal(job.status, 'failed');
+    assert.match(job.error, autoCancelOnStall ? /静默超过/ : /超时终止/);
+    assert.deepEqual(job.changedFiles, ['packages/example/tracked.txt']);
+    assert.equal(job.checkpoint.postFileMtimes[job.changedFiles[0]], Math.trunc(fs.statSync(file).mtimeMs));
+    assert.equal((await rollbackCodexJob(job)).rolledBack, true);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'before');
+  }
+  assert.equal(readRpc(dir, 'turn/interrupt').length, 2);
+  await eventually(() => readRpc(dir, 'stdin/end').length === readRpc(dir, 'initialize').length);
+});
+
+test('文件修改开始、失败和拒绝仅保留进度，不产生虚假改动和回滚目标', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const { cwd } = createEngineRepo(dir);
+  const result = await call('codex_exec', { cwd, prompt: '补丁失败', sandbox: 'workspace-write' });
+  const { job } = result.structuredContent;
+  assert.deepEqual(job.changedFiles, []);
+  assert.equal(job.noChangesWarning, true);
+  assert.ok(job.events.some((event) => event.title.includes('准备文件修改')));
+  assert.deepEqual(job.checkpoint.postFileMtimes, {});
+});
+
+test('Windows 包装器提前退出后按仍存活的子进程编号回收整棵树', (t) => {
+  const calls = [];
+  const original = childProcess.spawnSync;
+  // 拦截系统操作，绝不能对测试编号执行真实终止命令。
+  childProcess.spawnSync = (command, args) => {
+    calls.push([command, args]);
+    return { status: 0, stdout: '801\r\n802\r\n' };
+  };
+  syncBuiltinESMExports();
+  t.after(() => { childProcess.spawnSync = original; syncBuiltinESMExports(); });
+  const target = { child: { pid: 800, exitCode: 0, signalCode: null } };
+  AppServerClient.prototype.forceStop.call(target);
+  if (process.platform === 'win32') {
+    assert.match(calls[0][1].at(-1), /ParentProcessId=800/);
+    assert.deepEqual(calls.slice(1), ['801', '802'].map((pid) => ['taskkill', ['/PID', pid, '/T', '/F']]));
+  } else assert.deepEqual(calls, []);
+});
+
+test('双引擎配置和历史任务兼容，非法配置重置为 auto', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-migrate-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cfg = new ConfigStore(dir);
+  assert.equal(cfg.getConfig().engine, 'auto');
+  cfg.saveConfig({ engine: 'app-server' });
+  assert.equal(new ConfigStore(dir).getConfig().engine, 'app-server');
+  assert.equal(cfg.saveConfig({ engine: 'unknown' }).engine, 'auto');
+  fs.writeFileSync(path.join(dir, 'jobs.json'), JSON.stringify([{ id: 'old', status: 'completed' }]));
+  const previous = new JobStore(dir).getJob('old');
+  assert.deepEqual([previous.engine, previous.engineFallback, previous.threadId || '', previous.turnId, previous.parentThreadId],
+    ['exec', false, '', '', '']);
+});
+
+test('默认长连接支持原生契约、流式事件和续聊，审查与单次 exec 覆盖仍使用独立进程', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const schema = { type: 'object', properties: { ok: { type: 'boolean' } } };
+  const first = await call('codex_exec', { prompt: '测试', model: 'test-model', reasoning_effort: 'high', output_schema: schema });
+  const { job } = first.structuredContent;
+  assert.equal(job?.status, 'completed', first.content[0].text);
+  assert.deepEqual([job.engine, job.engineFallback, job.structuredResult], ['app-server', false, { ok: true }]);
+  assert.ok(job.threadId && job.turnId);
+  const [init, ready, start, turn] = readRpc(dir);
+  assert.equal(init.method, 'initialize');
+  assert.ok(init.params.clientInfo.name && init.params.capabilities.experimentalApi);
+  assert.equal(ready.method, 'initialized');
+  assert.equal(ready.id, undefined);
+  assert.equal(start.params.sandbox, 'read-only');
+  assert.equal(start.params.approvalPolicy, 'never');
+  assert.deepEqual(turn.params, {
+    threadId: job.threadId, input: [{ type: 'text', text: '测试' }], cwd: dir, approvalPolicy: 'never',
+    model: 'test-model', effort: 'high', outputSchema: schema, sandboxPolicy: { type: 'readOnly' },
+  });
+  const resume = await call('codex_resume', { prompt: '流式', use_last: true });
+  const next = resume.structuredContent.job;
+  assert.deepEqual([next.threadId, next.engine, next.lastMessage], [job.threadId, 'app-server', '逐段回复']);
+  assert.notEqual(next.turnId, job.turnId);
+  assert.ok(next.events.some((e) => e.type === 'usage'));
+  assert.equal(readRpc(dir, 'thread/resume')[0].params.approvalPolicy, 'never');
+  assert.equal(readFixtureCalls(dir).length, 1);
+  const failure = await call('codex_exec', { prompt: '拒绝轮次' });
+  assert.equal(failure.structuredContent.job.status, 'failed');
+  assert.match(failure.structuredContent.job.error, /本轮无法执行/);
+  assert.equal(readFixtureCalls(dir).length, 1, '握手后不得重跑业务请求');
+  const review = await call('codex_review', { prompt: 'review', mode: 'base', base_branch: 'main' });
+  assert.equal(review.structuredContent.job.engine, 'exec');
+  assert.equal(readFixtureCalls(dir).at(-1)[0], 'review');
+  await call('app_save_config', { config: { engine: 'exec' } });
+  assert.equal((await call('codex_exec', { prompt: '旧版' })).structuredContent.job.engine, 'exec');
+  const override = await call('codex_resume', { prompt: '指定', engine: 'app-server', thread_id: job.threadId });
+  assert.equal(override.structuredContent.job.engine, 'app-server');
+  assert.equal((await call('codex_exec', { prompt: '非法', engine: 'bad' })).isError, true);
+});
+
+test('启动和握手失败仅在 auto 下回退，显式长连接返回诊断，精简失败可回退标准启动', async (t) => {
+  for (const mode of ['exit', 'reject']) {
+    const { dir, call } = createRuntimeFixture(t, { MOCK_INIT: mode });
+    for (const name of ['codex_exec', 'codex_resume']) {
+      const result = await call(name, { prompt: '兼容', thread_id: 'old-thread', slim_runtime: false });
+      const { job } = result.structuredContent;
+      assert.deepEqual([job.engine, job.engineFallback, job.status], ['exec', true, 'completed']);
+      assert.ok(job.events.some((e) => e.type === 'warning' && /initialize/.test(e.detail)));
+    }
+    const count = readFixtureCalls(dir).filter(([kind]) => kind === 'exec').length;
+    await call('app_save_config', { config: { engine: 'app-server', slimRuntime: false } });
+    for (const engine of ['app-server', undefined]) {
+      const rejected = await call('codex_exec', { prompt: '失败', engine });
+      assert.equal(rejected.isError, true);
+      assert.match(rejected.content[0].text, /app-server.*initialize/);
+    }
+    assert.equal(readFixtureCalls(dir).filter(([kind]) => kind === 'exec').length, count);
+    const forced = await call('codex_exec', { engine: 'exec', prompt: '独立' });
+    assert.equal(forced.structuredContent.job.engineFallback, false);
+  }
+  const { dir, call } = createRuntimeFixture(t, { MOCK_INIT: 'slim' });
+  const { job } = (await call('codex_exec', { prompt: '兼容' })).structuredContent;
+  assert.deepEqual([job.engine, job.slimRuntime, job.slimFallback], ['app-server', false, true]);
+  assert.deepEqual(readFixtureCalls(dir).map((args) => args.includes('-c')), [true, false]);
+});
+
+test('并发首发共用握手和进程，纠偏按线程路由，空闲时优雅退出并在下次请求重建', async (t) => {
+  const { dir, call, drain } = createRuntimeFixture(t, { CODEX_APP_SERVER_IDLE_MS: '120' });
+  const [a, b] = await Promise.all([activeJob(call, '等待甲'), activeJob(call, '等待乙')]);
+  assert.equal(readFixtureCalls(dir).length, 1);
+  assert.deepEqual(readFixtureCalls(dir)[0].slice(0, 2), ['app-server', '--stdio']);
+  assert.equal(readRpc(dir, 'initialize').length, 1);
+  assert.notEqual(a.threadId, b.threadId);
+  for (const job of [b, a]) {
+    const res = await call('codex_job_steer', { job_id: job.id, prompt: '纠偏' });
+    assert.deepEqual(res.structuredContent, { jobId: job.id, threadId: job.threadId, turnId: job.turnId });
+    assert.deepEqual(readRpc(dir, 'turn/steer').at(-1).params, {
+      threadId: job.threadId, expectedTurnId: job.turnId, input: [{ type: 'text', text: '纠偏' }],
+    });
+    await call('codex_job_steer', { job_id: job.id, prompt: '结束' });
+    const status = await call('codex_job_status', { job_id: job.id, wait_sec: 3 });
+    assert.equal(status.structuredContent.job.lastMessage, '收到-' + job.prompt);
+    assert.ok(status.structuredContent.job.events.some((event) => event.type === 'steer'));
+    if (job === b) {
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      assert.equal(readRpc(dir, 'stdin/end').length, 0);
+    }
+  }
+  await eventually(() => readRpc(dir, 'stdin/end').length);
+  const after = await call('codex_exec', { prompt: '重建' });
+  assert.equal(after.structuredContent.job.engine, 'app-server');
+  assert.equal(readRpc(dir, 'initialize').length, 2);
+  await drain();
+  assert.equal(readRpc(dir, 'stdin/end').length, 2);
+});
+
+test('纠偏拒绝空输入、独立进程和终态，竞态失败保留原任务结果', async (t) => {
+  const { call } = createRuntimeFixture(t, {});
+  const old = await call('codex_exec', { prompt: 'slow', engine: 'exec', background: true });
+  const invalid = await call('codex_job_steer', { job_id: old.structuredContent.job_id, prompt: '修改' });
+  assert.match(invalid.content[0].text, /exec.*codex_resume/);
+  const job = await activeJob(call, '等待纠偏');
+  const empty = await call('codex_job_steer', { job_id: job.id, prompt: '  ' });
+  assert.match(empty.content[0].text, /不能为空/);
+  for (const prompt of ['竞态', '再次纠偏']) {
+    const response = await call('codex_job_steer', { job_id: job.id, prompt });
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, /codex_resume/);
+  }
+  const result = (await call('codex_job_status', { job_id: job.id })).structuredContent.job;
+  assert.deepEqual([result.status, result.lastMessage, result.error], ['completed', '原始结果', '']);
+});
+
+test('意外审批请求即时拒绝并告警，额度热查询及推送不额外启动进程', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const approval = await call('codex_exec', { prompt: '审批', sync_wait_sec: 3 });
+  assert.equal(approval.structuredContent.job.lastMessage, '已拒绝');
+  assert.ok(approval.structuredContent.job.events.some((e) => e.type === 'warning' && e.detail.includes('requestApproval')));
+  assert.ok(readRpc(dir).some((msg) => msg.error && msg.id === 'approval-' + approval.structuredContent.job.threadId));
+  const hot = await call('app_refresh_usage', {});
+  assert.equal(hot.structuredContent.codexProfile.usage.primary.usedPercent, 45);
+  await call('codex_exec', { prompt: '额度' });
+  for (const name of ['app_get_dashboard_state', 'app_refresh_usage']) {
+    const profile = (await call(name, {})).structuredContent.codexProfile;
+    assert.equal(profile.usage.primary.usedPercent, 78);
+  }
+  assert.equal(readFixtureCalls(dir).length, 1);
+  assert.equal(readRpc(dir, 'account/rateLimits/read').length, 1);
 });
 
 test('validateSafeToken 与 quoteCmdArg 应拦截命令注入并正确保护含空格路径', () => {
@@ -1729,6 +2456,7 @@ test('v0.2.0 executeCodexTask 静默告警唤醒、自动终止、契约回退�
         prompt: '请修复边界问题',
         schemaPreset: 'code-change',
         background: true,
+        engine: 'exec',
         _idleTimeoutMs: 60,
         _stallCheckIntervalMs: 20,
         _forcePromptSchemaFallback: true,
@@ -1782,6 +2510,7 @@ test('v0.2.0 executeCodexTask 静默告警唤醒、自动终止、契约回退�
         slimRuntime: false,
         autoCancelOnStall: true,
         idleTimeoutSec: 90,
+        engine: 'exec',
         _idleTimeoutMs: 60,
         _stallCheckIntervalMs: 20,
         _spawnFn: () =>

@@ -1,8 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline';
-import { spawn } from 'node:child_process';
+import { AppServerClient, getRecentRateLimits, readHotRateLimits } from './app-server-client.mjs';
 import { spawnCodex } from './codex-runner.mjs';
 
 /**
@@ -260,132 +259,50 @@ let cachedLiveUsage = null;
 let cachedDefaultProfile = null;
 let cachedDefaultProfileAt = 0;
 
-/**
- * 彻底终止一次性探测用的子进程树，防止 Windows 下残留后台进程
- * @param {import('node:child_process').ChildProcess} child 子进程句柄
- */
-function killChildTree(child) {
-  if (!child || !child.pid) return;
-  if (process.platform === 'win32') {
-    spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-  } else {
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // 忽略已退出进程的错误
-    }
-  }
+/** 将带时间戳的协议额度快照转换为指挥台用量，并让旧档案缓存失效，返回最新用量。 */
+function rememberUsage({ result, updatedAt }) {
+  const raw = result?.rateLimits || result?.rateLimitsByLimitId?.codex;
+  if (!raw?.primary && !raw?.secondary) throw new Error('云端未返回有效额度');
+  const nowSec = Math.floor(Date.now() / 1000);
+  cachedLiveUsage = {
+    source: 'live',
+    updatedAt: new Date(updatedAt).toISOString(),
+    limitId: String(raw.limitId || raw.limit_id || 'codex'),
+    planType: String(raw.planType || raw.plan_type || ''),
+    primary: normalizeRateWindow(raw.primary, nowSec),
+    secondary: normalizeRateWindow(raw.secondary, nowSec),
+    resetCreditsCount: Number(result.rateLimitResetCredits?.availableCount || 0),
+  };
+  cachedDefaultProfile = null;
+  return cachedLiveUsage;
 }
 
-/**
- * 通过一次性 `codex app-server` 调用 `account/rateLimits/read` 向云端拉取实时 5h/周用量
- * 该调用不发起任何模型推理、不消耗对话配额，且复用本机 Codex 登录态
- * @param {number} timeoutMs 超时毫秒数
- * @returns {Promise<object>} 云端实时用量对象
- */
-export function fetchLiveCodexRateLimits(timeoutMs = 15000) {
-  return new Promise((resolve, reject) => {
-    const child = spawnCodex(['app-server'], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+/** 在指定毫秒数内优先使用推送和热连接，依次回退一次性探测与本地会话，返回规范化用量。 */
+export async function fetchLiveCodexRateLimits(timeoutMs = 15000) {
+  const recent = getRecentRateLimits();
+  if (recent) return rememberUsage(recent);
+  try {
+    const hot = await readHotRateLimits(Math.min(3000, timeoutMs));
+    if (hot) return rememberUsage(hot);
+  } catch { /* 热连接可能刚刚退出，继续使用兼容探测。 */ }
 
-    let settled = false;
-    let stderrText = '';
-    const rl = readline.createInterface({ input: child.stdout });
-
-    const finish = (err, data) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      rl.close();
-      killChildTree(child);
-      if (err) reject(err);
-      else resolve(data);
-    };
-
-    const timer = setTimeout(() => {
-      finish(new Error(`拉取云端实时用量超时（>${timeoutMs}ms）`));
-    }, timeoutMs);
-
-    child.stdin?.on('error', () => {});
-
-    const send = (msg) => {
-      try {
-        child.stdin.write(`${JSON.stringify(msg)}\n`);
-      } catch {
-        // 忽略进程已关闭时的写入异常
-      }
-    };
-
-    child.stderr?.on('data', (chunk) => {
-      stderrText += chunk.toString('utf8');
-    });
-
-    child.on('error', (err) => {
-      finish(new Error(`启动 codex app-server 失败: ${err.message}`));
-    });
-
-    child.on('close', (code) => {
-      if (!settled) {
-        finish(new Error(stderrText.trim() || `codex app-server 异常退出（code=${code}）`));
-      }
-    });
-
-    rl.on('line', (line) => {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('{')) return;
-      let msg;
-      try {
-        msg = JSON.parse(trimmed);
-      } catch {
-        return;
-      }
-
-      if (msg.id === 1) {
-        if (msg.error) {
-          finish(new Error(msg.error.message || 'app-server initialize 失败'));
-          return;
-        }
-        send({ jsonrpc: '2.0', method: 'initialized', params: {} });
-        send({ jsonrpc: '2.0', id: 2, method: 'account/rateLimits/read', params: {} });
-      } else if (msg.id === 2) {
-        if (msg.error) {
-          finish(new Error(msg.error.message || '查询实时用量失败'));
-          return;
-        }
-        const raw = msg.result?.rateLimits || msg.result?.rateLimitsByLimitId?.codex;
-        if (!raw) {
-          finish(new Error('云端未返回 rateLimits 数据'));
-          return;
-        }
-        const nowSec = Math.floor(Date.now() / 1000);
-        const liveUsage = {
-          source: 'live',
-          updatedAt: new Date().toISOString(),
-          limitId: String(raw.limitId || raw.limit_id || 'codex'),
-          planType: String(raw.planType || raw.plan_type || ''),
-          primary: normalizeRateWindow(raw.primary, nowSec),
-          secondary: normalizeRateWindow(raw.secondary, nowSec),
-          resetCreditsCount: Number(msg.result?.rateLimitResetCredits?.availableCount || 0),
-        };
-        cachedLiveUsage = liveUsage;
-        // 实时用量更新后主动失效 profile 缓存，确保下次读取立即可见最新数据
-        cachedDefaultProfile = null;
-        cachedDefaultProfileAt = 0;
-        finish(null, liveUsage);
-      }
-    });
-
-    send({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: { clientInfo: { name: 'codex-bridge', version: '0.1.0' } },
-    });
-  });
+  let probe;
+  try {
+    // 旧 CLI 的一次性探测不附加 --stdio，也不创建常驻单例。
+    probe = new AppServerClient(spawnCodex(['app-server'], { stdio: 'pipe' }));
+    const deadline = Date.now() + timeoutMs;
+    await probe.initialize(timeoutMs);
+    const result = await probe.rpc('account/rateLimits/read', {}, Math.max(1, deadline - Date.now()));
+    return rememberUsage({ result, updatedAt: Date.now() });
+  } catch (err) {
+    const local = readLatestRateLimits(resolveCodexHome());
+    if (!local) throw err;
+    cachedDefaultProfile = null;
+    cachedLiveUsage = null;
+    return local;
+  } finally {
+    probe?.close('一次性额度探测结束');
+  }
 }
 
 /**
@@ -395,6 +312,9 @@ export function fetchLiveCodexRateLimits(timeoutMs = 15000) {
  */
 export function readCodexProfile(customCodexHome) {
   const useCache = !customCodexHome;
+  const recent = useCache && getRecentRateLimits();
+  // 推送到达后立即更新默认档案，不能把当前账号用量混入自定义目录。
+  if (recent && recent.updatedAt > (Date.parse(cachedLiveUsage?.updatedAt) || 0)) rememberUsage(recent);
   if (useCache && cachedDefaultProfile && Date.now() - cachedDefaultProfileAt < PROFILE_CACHE_TTL_MS) {
     return structuredClone(cachedDefaultProfile);
   }

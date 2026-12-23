@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { acquireAppServer, ensureServerRunning } from './app-server-client.mjs';
 import {
+  ALLOWED_ENGINES,
   ALLOWED_REASONING_EFFORTS,
   ALLOWED_SANDBOX_MODES,
   clampIdleTimeout,
@@ -18,8 +20,335 @@ import {
 /** 复用并重新导出推理强度白名单，保证配置存储、工具契约与 CLI 参数构建使用单一真源 */
 export { ALLOWED_REASONING_EFFORTS };
 
+/** 从工具参数和任务仓库解析分叉来源，返回父线程编号和可继承的目录。 */
+export function resolveForkParent({ job_id, thread_id }, jobStore) {
+  const jobId = String(job_id || '').trim();
+  const threadId = String(thread_id || '').trim();
+  if (Boolean(jobId) === Boolean(threadId)) throw new Error('分叉必须提供 job_id 或 thread_id 中的一项');
+  const parent = jobId ? jobStore.getJob(jobId) : jobStore.findJobByThreadId(threadId);
+  if (jobId && !parent) throw new Error('未找到父任务 ' + jobId);
+  const parentThreadId = threadId || parent?.threadId;
+  // 同一线程可能有多条记录，后续失败的续聊不能掩盖原线程的临时属性。
+  if (parent?.ephemeral || (parentThreadId && jobStore.isEphemeralThread(parentThreadId))) {
+    throw new Error('临时会话（ephemeral）没有持久化的 rollout，无法分叉，请先创建持久会话');
+  }
+  if (!parentThreadId) throw new Error('父任务尚未取得 threadId，无法分叉');
+  validateSafeToken(parentThreadId, 'thread_id');
+  return { parentThreadId, cwd: parent?.cwd };
+}
+
+/** 根据派发参数和任务仓库启动分叉，强制使用原生分叉引擎，返回新任务快照。 */
+export function forkCodexTask(options, jobStore) {
+  const parent = resolveForkParent({ job_id: options.jobId, thread_id: options.parentThreadId || options.threadId }, jobStore);
+  return executeCodexTask({
+    ...options, kind: 'fork', engine: 'app-server', cwd: options.cwd || parent.cwd,
+    parentThreadId: parent.parentThreadId, threadId: '',
+  }, jobStore);
+}
+
+/** 向指定任务补充提示词，返回接受纠偏的任务、线程和轮次编号。 */
+export async function steerCodexJob(jobId, prompt, jobStore) {
+  if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('纠偏指令 prompt 不能为空');
+  const job = jobStore.getJob(jobId);
+  const control = jobStore.getTurnControl(jobId);
+  const hint = '。请在原任务结束后使用 codex_resume 继续会话';
+  if (!job) throw new Error('未找到任务 ' + jobId + hint);
+  if (job.engine !== 'app-server') throw new Error('exec 引擎不支持中途纠偏' + hint);
+  if (job.status !== 'running' || !job.threadId || !job.turnId || !control?.active()) {
+    throw new Error('任务未运行或没有活跃轮次' + hint);
+  }
+  try {
+    await control.steer(prompt);
+  } catch (err) {
+    throw new Error('纠偏失败，轮次可能已结束：' + err.message + hint);
+  }
+  jobStore.appendEvent(jobId, { type: 'steer', title: '已追加纠偏指令', detail: prompt });
+  return { jobId, threadId: job.threadId, turnId: job.turnId };
+}
+
+/** 返回当前配置允许屏蔽的精简启动参数，仅覆盖本次进程的配置。 */
+function slimRuntimeArgs() {
+  const args = [
+    '-c', 'model_verbosity=low',
+    '-c', 'memories.generate_memories=false',
+    '-c', 'memories.use_memories=false',
+    '--disable', 'memories', '--disable', 'plugins',
+  ];
+  for (const name of readMcpServerNames()) args.push('-c', 'mcp_servers.' + name + '.enabled=false');
+  return args;
+}
+
+/** 读取给定目录所在的工作树根路径，非 Git 目录或裸仓库返回空字符串。 */
+async function gitRootOf(cwd) {
+  const result = await runGitCommand(cwd, ['rev-parse', '--show-toplevel']);
+  return result.ok ? result.stdout.trim() : '';
+}
+
+/** 仅回收本次创建且业务尚未开始的干净工作树，返回无法清理时的诊断信息。 */
+async function removeUnusedWorktree(tree) {
+  const status = await runGitCommand(tree.root, ['status', '--porcelain', '--untracked-files=all', '--ignored']);
+  if (!status.ok || status.stdout.trim()) return '工作树有变动或无法确认状态，已保留 ' + tree.root;
+  // Git 同时删除临时目录和注册信息，不能递归删除调用方提供的 cwd。
+  const removed = await runGitCommand(tree.source, ['worktree', 'remove', '--force', tree.root], 30_000);
+  return removed.ok ? '' : '回收工作树失败：' + removed.stderr.trim();
+}
+
+/** 基于原仓库 HEAD 创建独立工作树，返回根目录及与原 cwd 对应的子目录。 */
+async function prepareWorktree(cwd) {
+  const source = await gitRootOf(cwd);
+  if (!source) throw new Error('创建工作树需要有效的 Git 仓库');
+  const relative = path.relative(fs.realpathSync(source), fs.realpathSync(cwd));
+  const target = path.join(os.tmpdir(), 'codex-bridge-worktree-' + crypto.randomUUID());
+  const result = await runGitCommand(cwd, ['worktree', 'add', '--detach', target, 'HEAD'], 60_000);
+  // 创建失败绝不回到原目录写入，因为该任务已经按隔离模式通过了并发检查。
+  if (!result.ok) throw new Error('创建 Git 工作树失败：' + result.stderr.trim());
+  const tree = { source, root: target, cwd: path.resolve(target, relative) };
+  try {
+    // 未提交子目录可能并不存在于 HEAD，链接也可能指回原仓库，均禁止降级到根目录执行。
+    const actual = path.relative(fs.realpathSync(target), fs.realpathSync(tree.cwd));
+    if (actual === '..' || actual.startsWith('..' + path.sep) || path.isAbsolute(actual) || !fs.statSync(tree.cwd).isDirectory()) {
+      throw new Error('工作目录超出隔离范围');
+    }
+    return tree;
+  } catch (err) {
+    const warning = await removeUnusedWorktree(tree);
+    throw new Error('新工作树中不存在可用的对应子目录 ' + relative + '：' + err.message + ' ' + warning);
+  }
+}
+
 /** 同一二进制和子命令共享一次帮助探测，包括并发启动中的请求。 */
 const cliSupportCache = new Map();
+
+/**
+ * 在共享连接上运行单个任务，返回轮次终态，由调用方统一汇总改动和结构化结果。
+ * @param {object} client 已占用的长连接
+ * @param {object} job 当前任务快照
+ * @param {object} store 保存事件和控制句柄的任务仓库
+ * @param {object} options 协议参数、超时及静默策略
+ */
+async function runAppTurn(client, job, store, options) {
+  const { id, cwd, kind, sandbox, model, ephemeral, parentThreadId, addDirs } = job;
+  const { reasoningEffort, outputSchema, idleMs, checkMs, autoCancelOnStall, timeoutSec } = options;
+  let threadId = options.resumeId || '';
+  let turnId = '';
+  let unsubscribe;
+  let startingTurn;
+  let ended = false;
+  let cancelling;
+  let cancellation;
+  let lastActivity = Date.now();
+  let stalled = false;
+  let message = '';
+  let messageId;
+  const early = [];
+  let resolveTurn;
+  const done = new Promise((resolve) => { resolveTurn = resolve; });
+  // 所有调用者共享同一个收尾结果，取消响应也必须等 Git 指纹和终态落盘。
+  const settled = done.then((outcome) => options.finalize(outcome, Boolean(startingTurn) && !outcome.startRejected));
+  let signalStarted;
+  const hasTurn = new Promise((resolve) => { signalStarted = resolve; });
+
+  /** 从启动通知或响应确认轮次编号，立即开放控制并重放同线程早到的通知。 */
+  function bindTurn(value) {
+    if (!value || turnId || ended) return;
+    turnId = value;
+    signalStarted();
+    store.updateJob(id, { turnId });
+    store.appendEvent(id, { type: 'lifecycle', title: '已开始 Codex 轮次', detail: turnId });
+    for (const event of early.splice(0)) notify(...event);
+  }
+
+  /** 只接收首次终态，防止迟到的中断通知或断线覆盖成功结果。 */
+  function finish(outcome) {
+    if (ended) return;
+    ended = true;
+    resolveTurn(outcome);
+  }
+
+  /** 按目标状态和原因请求软中断，启动响应丢失时必须等到确认停止，返回收尾后的取消结果。 */
+  function cancel(status, reason = '用户主动取消任务', requireStop = false) {
+    if (cancelling) return cancelling;
+    if (ended) return Promise.resolve({ cancelled: false, job: store.getJob(id), message: '轮次已经结束' });
+    cancellation = { status, error: reason };
+    cancelling = (async () => {
+      const deadline = Date.now() + 5000;
+      let timer;
+      try {
+        // 已发出 turn/start 时，先等到轮次编号再中断，避免提前放开仍有写入的目录。
+        if (!turnId && startingTurn) {
+          const limit = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('等待轮次编号超时')), 5000);
+          });
+          await Promise.race([hasTurn, done, limit]);
+        }
+        if (turnId && !ended) {
+          const interrupt = client.rpc('turn/interrupt', { threadId, turnId }, Math.max(1, deadline - Date.now()));
+          await Promise.race([interrupt, done]);
+        }
+      } catch (err) {
+        if (!ended) {
+          const title = requireStop ? '软中断未确认，继续监听并保留写锁' : '软中断失败，已在本地取消';
+          store.appendEvent(id, { type: 'warning', title, detail: err.message });
+          if (requireStop) await done;
+          else cancellation.unconfirmed = true;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+      finish(cancellation);
+      const cancelled = (await done) === cancellation;
+      const snapshot = await settled;
+      return { cancelled, job: snapshot, message: cancelled ? '已终止任务 ' + id : '轮次已经结束' };
+    })();
+    return cancelling;
+  }
+
+  /** 处理当前线程的通知，合并流式文本并将命令和文件事件映射到已有时间线。 */
+  function notify(method, params) {
+    if (ended) return;
+    // 服务端可能已开始写入，但 turn/start 的响应尚未到达甚至永久丢失。
+    if (method === 'turn/started') bindTurn(params.turn?.id || params.turnId);
+    // 同一数据块中可能同时收到启动响应及完成通知，等到掌握轮次编号再分发。
+    if (!turnId && method !== 'bridge/warning') {
+      early.push([method, params]);
+      return;
+    }
+    const eventTurn = params.turnId || params.turn?.id;
+    if (eventTurn && eventTurn !== turnId) return;
+    lastActivity = Date.now();
+    stalled = false;
+    store.touchActivity(id);
+    if (method === 'bridge/warning') {
+      store.appendEvent(id, { type: 'warning', title: '非交互模式拒绝请求', detail: params.message });
+    } else if (method === 'item/agentMessage/delta') {
+      if (messageId !== params.itemId) message = '';
+      messageId = params.itemId;
+      message += params.delta || '';
+      store.updateJob(id, { lastMessage: message });
+    } else if (method === 'item/completed' || method === 'item/started') {
+      const item = params.item || {};
+      const type = { agentMessage: 'agent_message', fileChange: 'file_change', commandExecution: 'command_execution' }[item.type] || item.type;
+      // 计划中的补丁和被拒绝的修改不属于回滚目标，真实落盘的差异仍由 Git 补齐。
+      if (type === 'file_change' && (method !== 'item/completed' || !['completed', 'applied', 'success'].includes(item.status))) {
+        store.appendEvent(id, { type: 'progress', title: method === 'item/started' ? '正在准备文件修改' : '文件修改未确认生效', detail: item.status });
+        return;
+      }
+      handleStdoutLine(id, JSON.stringify({ type: method, item: { ...item, type } }), store);
+    } else if (method === 'thread/tokenUsage/updated') {
+      store.appendEvent(id, { type: 'usage', title: '本轮用量更新', detail: JSON.stringify(params.tokenUsage?.last || {}) });
+    } else if (method === 'error') {
+      store.appendEvent(id, { type: 'error', title: '轮次执行异常', detail: params.error?.message });
+    } else if (method === 'turn/completed') {
+      const turn = params.turn || params;
+      if (turn.status === 'interrupted' && cancellation) return finish(cancellation);
+      const final = Array.isArray(turn.items) && turn.items.findLast((item) => item?.type === 'agentMessage')?.text;
+      if (final) store.updateJob(id, { lastMessage: final });
+      finish(turn.status === 'completed' ? { status: 'completed' }
+        : { status: 'failed', error: turn.error?.message || '轮次结束，状态为 ' + turn.status });
+    }
+  }
+
+  /** 从服务端查询当前目录最近的持久会话，排除已失效的本地候选编号。 */
+  async function latestThread(excludedId) {
+    const list = await client.rpc('thread/list', { cwd, limit: 10, archived: false, sortKey: 'updated_at' });
+    const match = list?.data?.find((item) => item.id && item.id !== excludedId && !item.ephemeral && !store.isEphemeralThread(item.id));
+    if (!match) throw new Error('当前目录没有可续聊的会话，请指定 thread_id');
+    return match.id;
+  }
+
+  /** 创建、恢复或分叉目标线程，绑定通知后才发送用户输入，避免遗漏快速完成的轮次。 */
+  async function start() {
+    if (kind === 'resume' && !threadId) threadId = await latestThread();
+    if (ended) return;
+    const session = {
+      cwd, sandbox, approvalPolicy: 'never', model: model || undefined,
+      config: options.enableGeminiFallback ? { project_doc_fallback_filenames: ['GEMINI.md'] } : undefined,
+    };
+    const method = kind === 'resume' ? 'thread/resume' : kind === 'fork' ? 'thread/fork' : 'thread/start';
+    if (kind === 'resume') session.threadId = threadId;
+    else session.ephemeral = ephemeral;
+    if (kind === 'fork') {
+      session.threadId = parentThreadId;
+      if (ephemeral) session.excludeTurns = true;
+    }
+    let opened;
+    try {
+      opened = await client.rpc(method, session);
+    } catch (err) {
+      // 显式选定的线程不能替换，连接中断、超时和权限错误也不能改投其他会话。
+      if (ended || client.closed || !options.useLast || !options.resumeId || err.code === 'RPC_TIMEOUT' ||
+          !/not found|missing|invalid thread|no rollout|does not exist|archived|expired|unknown thread|不存在|失效|未找到/i.test(err.message)) throw err;
+      session.threadId = await latestThread(threadId);
+      if (ended) return;
+      opened = await client.rpc(method, session);
+    }
+    if (ended) return;
+    threadId = opened?.thread?.id || opened?.threadId;
+    if (!threadId || threadId === parentThreadId) throw new Error(method + ' 未返回有效的线程编号');
+    unsubscribe = client.subscribe(threadId, {
+      notify, disconnect: (err) => finish({ status: 'failed', error: err.message, disconnected: true }),
+    });
+    store.updateJob(id, { threadId });
+    startingTurn = client.rpc('turn/start', {
+      threadId, input: [{ type: 'text', text: job.prompt }], cwd, approvalPolicy: 'never',
+      model: model || undefined, effort: ALLOWED_REASONING_EFFORTS.includes(reasoningEffort) ? reasoningEffort : undefined,
+      outputSchema: outputSchema || undefined,
+      sandboxPolicy: sandbox === 'read-only' ? { type: 'readOnly' }
+        : { type: 'workspaceWrite', writableRoots: addDirs, networkAccess: false },
+    }, options.startTimeoutMs);
+    const started = await startingTurn;
+    const returnedId = started?.turn?.id || started?.turnId;
+    if (ended) {
+      // 启动响应晚于取消时补发中断，不能让孤立轮次继续写入。
+      if (cancellation?.unconfirmed && !turnId && returnedId) await client.rpc('turn/interrupt', { threadId, turnId: returnedId }, 5000);
+      return;
+    }
+    bindTurn(returnedId);
+    if (!turnId) throw new Error('turn/start 未返回有效的轮次编号');
+  }
+
+  store.attachTurn(id, {
+    active: () => !ended && !cancellation && Boolean(turnId),
+    /** 将补充指令限定在当前轮次，成功后刷新静默计时。 */
+    async steer(text) {
+      await client.rpc('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text }] });
+      lastActivity = Date.now();
+      stalled = false;
+    },
+    cancel,
+  });
+  const timer = setTimeout(() => cancel('failed', '任务执行超过 ' + timeoutSec + ' 秒超时终止'), options.timeoutMs);
+  const heartbeat = idleMs > 0 ? setInterval(() => {
+    const silent = Date.now() - lastActivity;
+    if (ended || stalled || silent < idleMs) return;
+    stalled = true;
+    const seconds = Math.max(1, Math.round(silent / 1000));
+    if (autoCancelOnStall) void cancel('failed', '任务静默超过 ' + seconds + ' 秒未响应，已自动终止');
+    else store.markStalled(id, seconds, store.getJob(id)?.events.at(-1)?.title);
+  }, Math.max(20, Math.min(5000, checkMs))) : null;
+  try {
+    // 启动阶段也允许取消，不让单个未响应的请求阻塞本地收尾。
+    start().catch((err) => {
+      if (ended) return;
+      const error = 'app-server 执行失败：' + err.message;
+      if (turnId && !client.closed) {
+        void cancel('failed', error, true);
+      } else {
+        finish({
+          status: 'failed', error, disconnected: Boolean(client.closed),
+          startRejected: err.code === 'RPC_REJECTED',
+          unconfirmed: Boolean(startingTurn) && err.code !== 'RPC_REJECTED',
+        });
+      }
+    });
+    return await settled;
+  } finally {
+    clearTimeout(timer);
+    clearInterval(heartbeat);
+    unsubscribe?.();
+    client.release();
+  }
+}
 
 /** 允许出现在模型名、分支名、Commit SHA、Thread ID 中的安全字符白名单 */
 const SAFE_TOKEN_PATTERN = /^[a-zA-Z0-9._:/@~^-]+$/;
@@ -585,6 +914,7 @@ export async function rollbackCodexJob(job, { force = false } = {}) {
   }
 
   const checkpoint = job.checkpoint;
+  if (job.rollbackBlocked) return { ...empty, message: job.rollbackBlocked };
   if (!checkpoint || !checkpoint.isGitRepo || !checkpoint.headSha) {
     return { ...empty, message: '该任务缺少任务前 Git 快照（可能为旧任务、只读任务或非 Git 目录），无法自动回滚' };
   }
@@ -767,9 +1097,11 @@ export function resolveEffectiveIdleTimeoutMs(idleTimeoutSec, overrideMs = null)
 export async function executeCodexTask(options, jobStore) {
   const {
     kind = 'exec',
+    engine = 'auto',
+    parentThreadId = '',
     source = 'model',
     prompt = '',
-    cwd,
+    cwd: requestedCwd,
     conversationId = '',
     conversationTitle = '',
     projectName = '',
@@ -803,6 +1135,9 @@ export async function executeCodexTask(options, jobStore) {
     _spawnFn = spawnCodex,
   } = options;
 
+  let cwd = requestedCwd;
+  const route = kind === 'review' ? 'exec' : kind === 'fork' ? 'app-server' : engine;
+  if (!ALLOWED_ENGINES.includes(route)) throw new Error('engine 只能为 auto、app-server 或 exec');
   validateExecutionParams({
     cwd,
     sandbox: kind === 'review' ? 'read-only' : sandbox,
@@ -822,7 +1157,7 @@ export async function executeCodexTask(options, jobStore) {
     }
   }
 
-  if ((kind === 'exec' || kind === 'resume') && !String(prompt).trim()) {
+  if (kind !== 'review' && !String(prompt).trim()) {
     throw new Error('prompt 不能为空');
   }
 
@@ -830,20 +1165,28 @@ export async function executeCodexTask(options, jobStore) {
   const effectiveTimeoutSec = clampTimeout(timeoutSec, 300);
   const effectiveIdleTimeoutSec = clampIdleTimeout(idleTimeoutSec, 90);
   const effectiveIdleTimeoutMs = resolveEffectiveIdleTimeoutMs(effectiveIdleTimeoutSec, _idleTimeoutMs);
-  // 仅在需要附加选项时探测，续聊不继承全局临时会话设置。
-  const capabilities = slimRuntime ? await detectCliSupport(kind) : null;
-  const useSlim = Boolean(capabilities?.slimRuntime);
-  const useEphemeral = ephemeral && await detectEphemeralSupport(kind);
-
-  // 解析输出契约（resume 模式继续原对话，不重传 --output-schema）
-  const resolvedContract =
-    kind === 'exec' || kind === 'review'
-      ? resolveOutputSchema({ outputSchema, schemaPreset })
-      : { schema: null, presetName: '' };
+  const resolvedContract = kind !== 'resume'
+    ? resolveOutputSchema({ outputSchema, schemaPreset })
+    : { schema: null, presetName: '' };
+  let client;
+  let fallbackReason = '';
+  if (route !== 'exec') {
+    try {
+      client = await acquireAppServer(_spawnFn, slimRuntime ? slimRuntimeArgs() : []);
+    } catch (err) {
+      // 仅在发送任何业务请求之前允许切换引擎，避免断线后重复写入。
+      ensureServerRunning();
+      if (route !== 'auto') throw err;
+      fallbackReason = err.message;
+    }
+  }
+  const capabilities = !client && slimRuntime ? await detectCliSupport(kind) : null;
+  const useSlim = client ? client.slimRuntime : Boolean(capabilities?.slimRuntime);
+  const useEphemeral = kind !== 'resume' && Boolean(ephemeral) && (Boolean(client) || await detectEphemeralSupport(kind));
 
   let schemaFile = '';
   let effectivePrompt = String(prompt || '');
-  if (resolvedContract.schema) {
+  if (!client && resolvedContract.schema) {
     const canUseNativeSchemaFlag =
       !_forcePromptSchemaFallback && (await detectOutputSchemaSupport(kind === 'review' ? 'review' : 'exec'));
     if (canUseNativeSchemaFlag) {
@@ -872,8 +1215,15 @@ export async function executeCodexTask(options, jobStore) {
   let lastMsgFile = '';
   let argOptions;
   let job = null;
+  let tree;
 
   try {
+    if (client && worktree) {
+      tree = await prepareWorktree(cwd);
+      cwd = tree.cwd;
+    } else if (client && skipGitRepoCheck !== true && !await gitRootOf(cwd)) {
+      throw new Error('目标目录不属于 Git 仓库，如需在此运行，请显式传入 skip_git_repo_check: true');
+    }
     // 写码类非 worktree 任务启动前拍摄无侵入 Git 快照，同时拿到脏文件基线用于精准差集与安全回滚
     if (effectiveSandbox === 'workspace-write' && !worktree) {
       const snap = await captureGitCheckpoint(cwd);
@@ -892,7 +1242,7 @@ export async function executeCodexTask(options, jobStore) {
 
     // 为 exec / resume 创建临时文件，用 -o 稳定捕获最终回复，避免 JSONL 截断丢失
     lastMsgFile =
-      kind === 'exec' || kind === 'resume'
+      !client && (kind === 'exec' || kind === 'resume')
         ? path.join(os.tmpdir(), `codex-bridge-last-${crypto.randomBytes(6).toString('hex')}.txt`)
         : '';
 
@@ -918,10 +1268,14 @@ export async function executeCodexTask(options, jobStore) {
       hasPrompt,
     };
 
+    ensureServerRunning();
     job = jobStore.createJob({
       kind,
+      engine: client ? 'app-server' : 'exec',
+      engineFallback: Boolean(fallbackReason),
+      parentThreadId,
       slimRuntime: useSlim,
-      slimFallback: slimRuntime && !useSlim,
+      slimFallback: client ? client.slimFallback : slimRuntime && !useSlim,
       ephemeral: useEphemeral,
       source,
       prompt: effectivePrompt,
@@ -932,20 +1286,85 @@ export async function executeCodexTask(options, jobStore) {
       presetId,
       model,
       sandbox: effectiveSandbox,
-      worktree: kind === 'exec' ? Boolean(worktree) : false,
+      worktree: (kind === 'exec' || kind === 'fork') && Boolean(worktree),
       skills: Array.isArray(skills) ? skills : [],
       missingSkills: Array.isArray(missingSkills) ? missingSkills : [],
       rulesMeta,
       addDirs: validatedAddDirs,
       checkpoint: persistedCheckpoint,
-      threadId,
+      // 请求中的编号只是候选值，只有服务端确认后才写入持久记录。
+      threadId: client ? '' : threadId,
       idleTimeoutSec: effectiveIdleTimeoutSec,
       schemaPreset: resolvedContract.presetName,
     });
   } catch (err) {
+    client?.release();
+    if (tree) {
+      const warning = await removeUnusedWorktree(tree);
+      if (warning) err.message += ' ' + warning;
+    }
     // 启动前任意阶段失败时立即回收临时 Schema 文件，避免残留
     cleanupTempFile(schemaFile);
     throw err;
+  }
+
+  if (fallbackReason) {
+    jobStore.appendEvent(job.id, { type: 'warning', title: 'app-server 不可用，已回退到 exec', detail: fallbackReason });
+    job = jobStore.getJob(job.id);
+  }
+
+  /** 根据终态、最终消息、错误和退出码汇总两种引擎的改动及契约结果，返回落盘快照。 */
+  async function finalize(status, lastMessage, error, exitCode) {
+    const current = jobStore.getJob(job.id);
+    if (current?.status !== 'running') return current;
+    const details = { exitCode, lastMessage, error };
+    if (effectiveSandbox === 'workspace-write' && (!worktree || client)) {
+      const root = tree?.root || persistedCheckpoint?.gitRoot || cwd;
+      const { changedFiles, gitDiffStat } = await collectGitDiffSummary(root, baselineMtimes);
+      details.changedFiles = changedFiles;
+      details.gitDiffStat = gitDiffStat;
+      if (persistedCheckpoint) {
+        details.postFileMtimes = snapshotFileMtimesObject(root, new Set([...current.changedFiles, ...changedFiles]));
+      }
+    }
+    if (status === 'completed') {
+      if (resolvedContract.schema) {
+        const extracted = extractStructuredJson(lastMessage);
+        if (extracted.ok) details.structuredResult = extracted.value;
+        else details.schemaError = extracted.error;
+      }
+      details.noChangesWarning = effectiveSandbox === 'workspace-write' &&
+        !current.changedFiles.length && !details.changedFiles?.length;
+      details.lastMessage ||= 'Codex 已完成任务，未返回额外文本摘要。';
+    }
+    return jobStore.finishJob(job.id, status, details);
+  }
+
+  if (client) {
+    const resumeLast = kind === 'resume' && (useLast || !threadId);
+    const completion = runAppTurn(client, job, jobStore, {
+      reasoningEffort, outputSchema: resolvedContract.schema, enableGeminiFallback,
+      idleMs: effectiveIdleTimeoutMs, checkMs: _stallCheckIntervalMs, autoCancelOnStall,
+      timeoutSec: effectiveTimeoutSec,
+      timeoutMs: options._timeoutMs ?? effectiveTimeoutSec * 1000,
+      startTimeoutMs: options._turnStartTimeoutMs,
+      useLast: resumeLast,
+      resumeId: resumeLast ? jobStore.findLatestJobByCwd(cwd)?.threadId : threadId,
+      /** 根据轮次结果和启动请求是否可能生效，回收未使用的工作树或采集终态指纹，返回任务快照。 */
+      async finalize({ status, error = '', disconnected, unconfirmed }, submitted) {
+        if (tree && !submitted) {
+          const warning = await removeUnusedWorktree(tree);
+          if (warning) jobStore.appendEvent(job.id, { type: 'warning', title: warning });
+          return jobStore.finishJob(job.id, status, { error });
+        }
+        if (disconnected || unconfirmed) {
+          const rollbackBlocked = '无法确认轮次已停止写入，禁止自动回滚，请人工检查工作区';
+          return jobStore.finishJob(job.id, status, { error, rollbackBlocked });
+        }
+        return finalize(status, jobStore.getJob(job.id)?.lastMessage || '', error, status === 'completed' ? 0 : null);
+      },
+    }).catch((err) => jobStore.finishJob(job.id, 'failed', { error: err.message }));
+    return background ? job : completion;
   }
 
   // 回退沿用同一任务、契约文件、快照及硬超时截止时间。
@@ -957,6 +1376,7 @@ export async function executeCodexTask(options, jobStore) {
   function runAttempt(resolve) {
     let child;
     try {
+      ensureServerRunning();
       child = _spawnFn(buildCodexArgs(argOptions), {
         cwd,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -1145,82 +1565,13 @@ export async function executeCodexTask(options, jobStore) {
         return;
       }
 
-      // 对写码类任务自动采集真实 git status / diff --stat，与启动前基线做差集精准提取本次改动
-      let gitSummary = { changedFiles: [], gitDiffStat: '' };
-      let postFileMtimes = null;
-      if (effectiveSandbox === 'workspace-write' && !worktree) {
-        const diffBaseDir = persistedCheckpoint?.gitRoot || cwd;
-        gitSummary = await collectGitDiffSummary(diffBaseDir, baselineMtimes);
-        const allTouched = Array.from(new Set([...(current?.changedFiles || []), ...gitSummary.changedFiles]));
-        postFileMtimes = snapshotFileMtimesObject(diffBaseDir, allTouched);
-      }
-
-      if (timedOut || stalledCancelled) {
-        const errorMsg = stalledCancelled
-          ? `任务静默超过 ${effectiveIdleTimeoutSec} 秒未响应，已自动终止`
-          : `任务执行超过 ${effectiveTimeoutSec} 秒超时终止`;
-        const finished = jobStore.finishJob(job.id, 'failed', {
-          exitCode: code,
-          lastMessage: finalMessage,
-          changedFiles: gitSummary.changedFiles,
-          gitDiffStat: gitSummary.gitDiffStat,
-          postFileMtimes,
-          error: errorMsg,
-        });
-        resolve(finished);
-        return;
-      }
-
-      if (code === 0) {
-        // 若启用了结构化输出契约，尝试解析提取 JSON，失败时保留原始 lastMessage 并记录警告
-        let structuredResult = null;
-        let schemaError = '';
-        if (resolvedContract.schema) {
-          const extracted = extractStructuredJson(finalMessage);
-          if (extracted.ok) {
-            structuredResult = extracted.value;
-          } else {
-            schemaError = extracted.error;
-          }
-        }
-
-        // 写码任务默认防“空跑”检测：exec/resume 且 workspace-write 成功退出但改动文件列表为空
-        const mergedChanged = Array.from(
-          new Set([...(current?.changedFiles || []), ...(gitSummary.changedFiles || [])]),
-        );
-        const noChangesWarning =
-          effectiveSandbox === 'workspace-write' &&
-          (kind === 'exec' || kind === 'resume') &&
-          mergedChanged.length === 0;
-
-        const finished = jobStore.finishJob(job.id, 'completed', {
-          exitCode: code,
-          lastMessage: finalMessage || 'Codex 已完成任务，未返回额外文本摘要。',
-          changedFiles: gitSummary.changedFiles,
-          gitDiffStat: gitSummary.gitDiffStat,
-          postFileMtimes,
-          structuredResult,
-          schemaError,
-          noChangesWarning,
-        });
-        resolve(finished);
-      } else {
-        const errSnippet = rawStderr
-          .split(/\r?\n/)
-          .filter((l) => l.trim() && !l.includes('could not create PATH aliases'))
-          .slice(-6)
-          .join('\n')
-          .trim();
-        const finished = jobStore.finishJob(job.id, 'failed', {
-          exitCode: code,
-          lastMessage: finalMessage,
-          changedFiles: gitSummary.changedFiles,
-          gitDiffStat: gitSummary.gitDiffStat,
-          postFileMtimes,
-          error: errSnippet || `codex 退出码为 ${code}`,
-        });
-        resolve(finished);
-      }
+      const errSnippet = rawStderr.split(/\r?\n/)
+        .filter((line) => line.trim() && !line.includes('could not create PATH aliases'))
+        .slice(-6).join('\n').trim();
+      const error = stalledCancelled ? `任务静默超过 ${effectiveIdleTimeoutSec} 秒未响应，已自动终止`
+        : timedOut ? `任务执行超过 ${effectiveTimeoutSec} 秒超时终止`
+          : code === 0 ? '' : errSnippet || `codex 退出码为 ${code}`;
+      resolve(await finalize(error ? 'failed' : 'completed', finalMessage, error, code));
     });
   }
   const completionPromise = new Promise(runAttempt);
@@ -1260,19 +1611,7 @@ export function buildCodexArgs(params) {
   } = params;
 
   const safeEffort = ALLOWED_REASONING_EFFORTS.includes(reasoningEffort) ? reasoningEffort : '';
-  const runtimeArgs = [];
-  if (params.slimRuntime) {
-    // 只覆盖本次子进程的配置，保留用户桌面端配置和其他执行参数。
-    runtimeArgs.push(
-      '-c', 'model_verbosity=low',
-      '-c', 'memories.generate_memories=false',
-      '-c', 'memories.use_memories=false',
-      '--disable', 'memories', '--disable', 'plugins',
-    );
-    for (const name of readMcpServerNames()) {
-      runtimeArgs.push('-c', 'mcp_servers.' + name + '.enabled=false');
-    }
-  }
+  const runtimeArgs = params.slimRuntime ? slimRuntimeArgs() : [];
   if (params.ephemeral && kind !== 'resume') runtimeArgs.push('--ephemeral');
 
   if (kind === 'review') {

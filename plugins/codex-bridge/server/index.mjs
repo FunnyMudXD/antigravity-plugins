@@ -4,9 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { ALLOWED_REASONING_EFFORTS, ConfigStore, clampSyncWait } from './config-store.mjs';
+import { ALLOWED_ENGINES, ALLOWED_REASONING_EFFORTS, ConfigStore, clampSyncWait } from './config-store.mjs';
 import { JobStore, normalizeWritePath } from './job-store.mjs';
-import { executeCodexTask, rollbackCodexJob, runCodexDoctor } from './codex-runner.mjs';
+import { shutdownAppServer } from './app-server-client.mjs';
+import { executeCodexTask, forkCodexTask, resolveForkParent, steerCodexJob, rollbackCodexJob, runCodexDoctor } from './codex-runner.mjs';
 import { fetchLiveCodexRateLimits, readCodexProfile } from './codex-account.mjs';
 import { listAvailableSkills, resolveSkillsPromptBlock } from './skill-resolver.mjs';
 import { resolveRulesPromptBlock } from './rule-resolver.mjs';
@@ -83,7 +84,9 @@ const groupProperty = { type: 'string', description: '任务组标识，最多�
 const jobIdsProperty = { type: 'array', items: { type: 'string' }, minItems: 1, description: '目标任务 ID 列表' };
 const concurrentWriteProperty = { type: 'boolean', description: '显式允许同目录并发写入，默认禁止，优先使用独立工作树' };
 
-/** 三个任务工具共享软等待和精简启动契约，临时会话仅适用于新任务。 */
+const engineProperty = { type: 'string', enum: ALLOWED_ENGINES, description: '覆盖全局引擎，auto 在长连接启动失败时回退到 exec' };
+
+/** 任务工具共享软等待和精简启动契约，临时会话仅适用于新任务。 */
 const runtimeProperties = {
   group_id: groupProperty,
   phase: { type: 'string', description: '当前任务阶段，最多保留 60 个字符，返工时需重新指定' },
@@ -178,6 +181,7 @@ const TOOLS = [
           description: '沙箱权限级别：read-only（只读）或 workspace-write（允许修改工作区）',
         },
         worktree: { type: 'boolean', description: '是否在独立 Git worktree 中执行任务' },
+        engine: engineProperty,
         allow_concurrent_write: concurrentWriteProperty,
         ...runtimeProperties,
         ephemeral: ephemeralProperty,
@@ -258,6 +262,8 @@ const TOOLS = [
         cwd: { type: 'string', description: '目标工作区根目录绝对路径' },
         thread_id: { type: 'string', description: '要继续的 Codex 会话 thread_id' },
         use_last: { type: 'boolean', description: '为 true 或未指定有效 thread_id 时继续最近一次会话，优先于 thread_id' },
+        skip_git_repo_check: { type: 'boolean', description: '明确允许在非 Git 目录续聊' },
+        engine: engineProperty,
         allow_concurrent_write: concurrentWriteProperty,
         ...runtimeProperties,
         model: { type: 'string', description: '可选：覆盖模型名称' },
@@ -378,9 +384,19 @@ const TOOLS = [
     },
   },
   {
+    name: 'codex_job_steer',
+    title: '纠正运行中的 Codex 任务',
+    description: '向 app-server 当前活跃轮次追加指令，任务结束后请使用 codex_resume。',
+    inputSchema: {
+      type: 'object', required: ['job_id', 'prompt'],
+      properties: { job_id: { type: 'string', minLength: 1 }, prompt: { type: 'string', minLength: 1 } },
+    },
+    _meta: { ui: { visibility: ['model', 'app'] } },
+  },
+  {
     name: 'codex_job_cancel',
     title: '终止运行中的 Codex 任务',
-    description: '按单个 ID、ID 列表或分组终止运行中的任务，三种选择器只能传一种。',
+    description: '按单个 ID、ID 列表或分组终止运行中的任务。长连接优先软中断并保留线程编号，三种选择器只能传一种。',
     inputSchema: {
       type: 'object',
       oneOf: [{ required: ['job_id'] }, { required: ['job_ids'] }, { required: ['group_id'] }],
@@ -494,6 +510,21 @@ const TOOLS = [
   },
 ];
 
+// 分叉与新任务共享执行选项，父线程提供默认目录，协议仅支持长连接。
+const forkProperties = { ...TOOLS.find((tool) => tool.name === 'codex_exec').inputSchema.properties };
+delete forkProperties.engine;
+TOOLS.push({
+  name: 'codex_fork',
+  title: '分叉已有 Codex 会话',
+  description: '从持久会话派生独立线程并执行新任务，省略 cwd 时继承父任务目录。',
+  inputSchema: {
+    type: 'object', required: ['prompt'],
+    oneOf: [{ required: ['job_id'] }, { required: ['thread_id'] }],
+    properties: { ...forkProperties, job_id: { type: 'string' }, thread_id: { type: 'string' } },
+  },
+  _meta: { ui: { visibility: ['model', 'app'] } },
+});
+
 /**
  * 格式化任务摘要文本，供 Antigravity 主模型直接阅读
  * @param {object} job 任务快照
@@ -504,7 +535,7 @@ function formatJobTextSummary(job, options = {}) {
   const lines = [
     `任务 ID: ${job.id}`,
     `状态: ${job.status}（耗时 ${job.elapsedSec ?? 0} 秒）`,
-    `模式: ${job.kind} | 沙箱: ${job.sandbox}${job.worktree ? ' | Worktree 隔离' : ''}`,
+    `模式: ${job.kind} | 引擎: ${job.engine}${job.engineFallback ? "（自动降级）" : ""} | 沙箱: ${job.sandbox}${job.worktree ? ' | Worktree 隔离' : ''}`,
     `工作目录: ${job.cwd}`,
     `运行时: ${job.slimRuntime ? '精简模式' : job.slimFallback ? '标准模式（精简启动已回退）' : '标准模式'} | ${job.ephemeral ? '临时会话（不可续聊）' : '持久会话'}`,
   ];
@@ -579,6 +610,7 @@ function formatJobTextSummary(job, options = {}) {
     lines.push(`⚠️ 结构化输出解析警告 (${job.schemaPreset || 'custom'}): ${job.schemaError}`);
   }
   if (job.error) lines.push(`错误信息: ${job.error}`);
+  if (job.rollbackBlocked) lines.push(job.rollbackBlocked);
   if (job.lastMessage) {
     lines.push('', job.status === 'running' ? '--- Codex 最近回复 ---' : '--- Codex 最终回复 ---', job.lastMessage);
   }
@@ -632,8 +664,10 @@ async function dispatchTask(options, args, cfg) {
     }
   }
   const metadata = { groupId: args.group_id ?? options.groupId, phase: args.phase };
-  const startup = jobStore.withJobMetadata(metadata, () => executeCodexTask({
+  const run = options.kind === 'fork' ? forkCodexTask : executeCodexTask;
+  const startup = jobStore.withJobMetadata(metadata, () => run({
     ...options,
+    engine: args.engine ?? cfg.engine,
     background: true,
     slimRuntime: typeof args.slim_runtime === 'boolean' ? args.slim_runtime : cfg.slimRuntime,
     ephemeral: options.kind !== 'resume' &&
@@ -741,6 +775,10 @@ function summarizeJobForList(job) {
     rolledBack: Boolean(job.rolledBack),
     rolledBackAt: job.rolledBackAt || '',
     threadId: job.threadId || '',
+    engine: job.engine,
+    engineFallback: job.engineFallback,
+    parentThreadId: job.parentThreadId,
+    turnId: job.turnId,
     elapsedSec: job.elapsedSec ?? 0,
     idleSec: job.idleSec ?? 0,
     idleTimeoutSec: job.idleTimeoutSec ?? 90,
@@ -873,10 +911,19 @@ async function handleToolCall(name, args = {}) {
         return toolResult(summary, report, !report.installed);
       }
 
+      case 'codex_job_steer': {
+        const result = await steerCodexJob(args.job_id, args.prompt, jobStore);
+        return toolResult('已向当前轮次追加纠偏指令', result);
+      }
+
+      case 'codex_fork':
       case 'codex_exec': {
         const cfg = configStore.getConfig();
         const preset = configStore.getPreset(args.preset_id);
-        const targetCwd = args.cwd || cfg.defaultCwd;
+        // 先校验原始指令，避免规则前缀掩盖空输入。分叉的真实目录必须在检查写锁之前确定。
+        if (typeof args.prompt !== 'string' || !args.prompt.trim()) throw new Error('prompt 不能为空');
+        const parent = name === 'codex_fork' ? resolveForkParent(args, jobStore) : null;
+        const targetCwd = args.cwd || parent?.cwd || cfg.defaultCwd;
         const effectiveSchemaPreset =
           args.schema_preset !== undefined ? args.schema_preset : preset?.schemaPreset || '';
         // 提前校验输出契约参数，非法预设名直接返回可读错误
@@ -900,7 +947,8 @@ async function handleToolCall(name, args = {}) {
         const finalPrompt = `${skillRes.promptBlock}${ruleRes.promptBlock}${prefixedPrompt}`;
         return await dispatchTask(
           {
-            kind: 'exec',
+            kind: parent ? 'fork' : 'exec',
+            parentThreadId: parent?.parentThreadId,
             source: args.source || 'model',
             prompt: finalPrompt,
             cwd: targetCwd,
@@ -938,7 +986,7 @@ async function handleToolCall(name, args = {}) {
             schemaPreset: effectiveSchemaPreset,
             skipGitRepoCheck:
               args.skip_git_repo_check !== undefined
-                ? Boolean(args.skip_git_repo_check)
+                ? args.skip_git_repo_check === true
                 : cfg.skipGitRepoCheck,
           },
           args,
@@ -947,6 +995,7 @@ async function handleToolCall(name, args = {}) {
       }
 
       case 'codex_resume': {
+        if (typeof args.prompt !== 'string' || !args.prompt.trim()) throw new Error('prompt 不能为空');
         const cfg = configStore.getConfig();
         const targetCwd = args.cwd || cfg.defaultCwd;
         // 与执行器的 --last 分支一致，避免同时给出两个参数时从被忽略的线程继承元数据。
@@ -986,6 +1035,7 @@ async function handleToolCall(name, args = {}) {
             projectName,
             threadId: useLast ? '' : threadId,
             useLast,
+            skipGitRepoCheck: args.skip_git_repo_check === undefined ? cfg.skipGitRepoCheck : args.skip_git_repo_check === true,
             model: args.model !== undefined ? args.model : cfg.defaultModel,
             reasoningEffort:
               args.reasoning_effort !== undefined
@@ -1110,12 +1160,12 @@ async function handleToolCall(name, args = {}) {
           return toolResult('请提供 job_id、job_ids 或 group_id 中的一项有效参数。', { error: 'INVALID_ARGUMENT' }, true);
         }
         if (targets) {
-          const batch = jobStore.cancelJobs(targets.jobIds);
+          const batch = await jobStore.cancelJobs(targets.jobIds);
           const text = [`共 ${batch.total} 项，已取消 ${batch.cancelledCount} 项，跳过 ${batch.skippedCount} 项。`,
             ...batch.results.map((item) => `- ${item.jobId} ${item.message}`)].join('\n');
           return toolResult(text, { groupId: targets.groupId, ...batch });
         }
-        const res = jobStore.cancelJob(args.job_id);
+        const res = await jobStore.cancelJob(args.job_id);
         return toolResult(res.message, res, !res.cancelled && !res.job);
       }
 
@@ -1211,7 +1261,7 @@ async function handleToolCall(name, args = {}) {
         const liveUsage = await fetchLiveCodexRateLimits();
         const codexProfile = readCodexProfile();
         return toolResult(
-          `已从云端刷新实时用量：5 小时已用 ${liveUsage.primary?.usedPercent ?? '-'}%，7 天周已用 ${liveUsage.secondary?.usedPercent ?? '-'}%。`,
+          `${liveUsage.source === "local" ? "已读取本地用量" : "已从云端刷新实时用量"}：5 小时已用 ${liveUsage.primary?.usedPercent ?? '-'}%，7 天周已用 ${liveUsage.secondary?.usedPercent ?? '-'}%。`,
           { codexProfile },
         );
       }
@@ -1369,6 +1419,15 @@ function startServer() {
     crlfDelay: Infinity,
   });
 
+  // 宿主关闭输入时优先让 Codex 正常退出，进程同步退出时兜底回收遗留子进程。
+  rl.once('close', () => shutdownAppServer());
+  process.once('exit', () => shutdownAppServer(true));
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.once(signal, () => {
+      shutdownAppServer();
+      process.stdin.destroy();
+    });
+  }
   rl.on('line', (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;

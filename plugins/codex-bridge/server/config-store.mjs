@@ -4,6 +4,9 @@ import path from 'node:path';
 /** 允许的沙箱安全模式白名单，禁止透传 danger-full-access */
 export const ALLOWED_SANDBOX_MODES = ['read-only', 'workspace-write'];
 
+/** 自动模式仅在长连接初始化失败时允许切换引擎。 */
+export const ALLOWED_ENGINES = ['auto', 'app-server', 'exec'];
+
 /** 允许透传的推理强度（思考强度）档位白名单，覆盖本机 Codex 模型支持范围 */
 export const ALLOWED_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
@@ -108,6 +111,7 @@ export function clampSyncWait(value, fallback = 90) {
 export function createDefaultConfig() {
   return {
     version: 1,
+    engine: 'auto',
     defaultModel: '',
     defaultReasoningEffort: '',
     defaultSandbox: 'workspace-write',
@@ -220,6 +224,7 @@ export class ConfigStore {
   #mergeAndSanitize(input) {
     const base = createDefaultConfig();
     const merged = { ...base, ...(input && typeof input === 'object' ? input : {}) };
+    if (!ALLOWED_ENGINES.includes(merged.engine)) merged.engine = base.engine;
 
     // 强制校验默认沙箱白名单，防止危险权限写入配置
     if (!ALLOWED_SANDBOX_MODES.includes(merged.defaultSandbox)) {
@@ -241,7 +246,8 @@ export class ConfigStore {
     );
     merged.autoCancelOnStall = Boolean(merged.autoCancelOnStall);
     merged.defaultCwd = String(merged.defaultCwd || '').trim();
-    merged.skipGitRepoCheck = Boolean(merged.skipGitRepoCheck);
+    // 只有明确的布尔值 true 才允许绕过仓库检查。
+    merged.skipGitRepoCheck = merged.skipGitRepoCheck === true;
     // 默认开启 Antigravity 约束规则自动透传，仅在显式配置为 false 时关闭
     merged.autoInjectRules = merged.autoInjectRules !== undefined ? Boolean(merged.autoInjectRules) : true;
     // 清洗排除规则名单（兼容数组或逗号/换行分隔字符串，去重保序）
