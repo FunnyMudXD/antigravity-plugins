@@ -759,7 +759,7 @@ export function resolveEffectiveIdleTimeoutMs(idleTimeoutSec, overrideMs = null)
 }
 
 /**
- * 校验并拼接 `codex exec` / `codex exec resume` / `codex review` 命令参数并启动执行
+ * 启动 Codex 任务。审查指令通过标准输入传递时，在指令开头注明审查范围。
  * @param {object} options 执行选项
  * @param {import('./job-store.mjs').JobStore} jobStore 任务存储实例
  * @returns {Promise<object>} 同步模式下返回完整任务快照；后台模式下立即返回初始任务快照
@@ -855,6 +855,18 @@ export async function executeCodexTask(options, jobStore) {
     }
   }
 
+  // 输出契约降级也会生成指令，因此要等提示词组装完再决定是否使用原生范围参数。
+  const hasPrompt = Boolean(effectivePrompt.trim());
+  if (kind === 'review' && hasPrompt) {
+    let scope = '请审查所有未提交改动，包括已暂存（staged）、未暂存（unstaged）和未跟踪（untracked）的文件。';
+    if (reviewMode === 'base' && baseBranch) {
+      scope = `请以基准分支 ${baseBranch} 与 HEAD 的共同祖先为起点，审查当前分支相对该基准分支的改动。`;
+    } else if (reviewMode === 'commit' && commitSha) {
+      scope = `请仅审查提交 ${commitSha} 引入的改动。`;
+    }
+    effectivePrompt = `审查范围：${scope}\n\n${effectivePrompt}`;
+  }
+
   let baselineMtimes = null;
   let persistedCheckpoint = null;
   let lastMsgFile = '';
@@ -903,7 +915,7 @@ export async function executeCodexTask(options, jobStore) {
       commitSha,
       lastMsgFile,
       outputSchemaFile: schemaFile,
-      hasPrompt: Boolean(effectivePrompt.trim()),
+      hasPrompt,
     };
 
     job = jobStore.createJob({
@@ -1030,7 +1042,7 @@ export async function executeCodexTask(options, jobStore) {
     if (child.stdin) {
       // 防止子进程提前退出导致 EPIPE 未捕获异常打崩 MCP Server
       child.stdin.on('error', () => {});
-      if (effectivePrompt.trim()) {
+      if (hasPrompt) {
         child.stdin.write(effectivePrompt, 'utf8');
       }
       child.stdin.end();
@@ -1223,7 +1235,7 @@ export async function executeCodexTask(options, jobStore) {
 
 /**
  * 组装传给 codex-cli 的安全命令行参数
- * @param {object} params 参数集合
+ * @param {object} params 命令选项，其中 hasPrompt 表示是否有需要从标准输入读取的指令
  * @returns {string[]} CLI 参数列表
  */
 export function buildCodexArgs(params) {
@@ -1275,12 +1287,15 @@ export function buildCodexArgs(params) {
     if (enableGeminiFallback) {
       args.push('-c', 'project_doc_fallback_filenames=["GEMINI.md"]');
     }
-    if (reviewMode === 'base' && baseBranch) {
-      args.push('--base', baseBranch);
-    } else if (reviewMode === 'commit' && commitSha) {
-      args.push('--commit', commitSha);
-    } else {
-      args.push('--uncommitted');
+    // review 的范围参数与位置参数「-」互斥。有指令时，范围已经写入标准输入。
+    if (!hasPrompt) {
+      if (reviewMode === 'base' && baseBranch) {
+        args.push('--base', baseBranch);
+      } else if (reviewMode === 'commit' && commitSha) {
+        args.push('--commit', commitSha);
+      } else {
+        args.push('--uncommitted');
+      }
     }
     if (outputSchemaFile) {
       args.push('--output-schema', outputSchemaFile);

@@ -43,7 +43,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const SERVER_ENTRY = path.join(PLUGIN_ROOT, 'server', 'index.mjs');
 
 /**
- * 在隔离目录生成本地 CLI 替身，记录帮助探测和执行参数，不调用模型或用户账号。
+ * 在隔离目录生成本地 CLI 替身，记录帮助探测、执行参数和审查指令，不调用模型或用户账号。
  * @param {string} dir 临时目录
  * @returns {object} 用于启动 MCP 服务或直接测试能力探测的环境变量
  */
@@ -85,6 +85,8 @@ if (args[0] === 'app-server') {
     console.error('业务失败');
     process.exitCode = 1;
   } else if (args[0] === 'review') {
+    // 记录子进程实际收到的内容，避免仅检查任务快照而漏掉标准输入传输错误。
+    fs.writeFileSync(path.join(home, 'review-stdin.txt'), prompt);
     console.log('审查结束');
   } else {
     // 为同一目录的不同会话生成可区分的线程号，便于核对返工继承来源。
@@ -752,7 +754,44 @@ test('parseCodexJsonlLine 应准确提取 threadId、命令执行、改动文件
   assert.equal(reply.lastMessage, '全部测试已通过。');
 });
 
-test('buildCodexArgs 应正确构造 exec / resume / review 参数并强制 stdin 传参', () => {
+test('buildCodexArgs 应按是否有审查指令互斥使用原生范围参数和标准输入', () => {
+  for (const [options, flags] of [
+    [{ reviewMode: 'uncommitted' }, ['--uncommitted']],
+    [{ reviewMode: 'base', baseBranch: 'main' }, ['--base', 'main']],
+    [{ reviewMode: 'commit', commitSha: 'abc1234' }, ['--commit', 'abc1234']],
+  ]) {
+    const params = { kind: 'review', ...options };
+    assert.deepEqual(buildCodexArgs({ ...params, hasPrompt: false }), ['review', ...flags]);
+    assert.deepEqual(buildCodexArgs({ ...params, hasPrompt: true }), ['review', '-']);
+  }
+});
+
+test('codex_review 应在标准输入中保留审查范围和默认规则或自定义要求', async (t) => {
+  const { dir, call } = createRuntimeFixture(t);
+  const rulesDir = path.join(dir, '.agents', 'rules');
+  fs.mkdirSync(rulesDir, { recursive: true });
+  fs.writeFileSync(path.join(rulesDir, 'review.md'), '---\ntrigger: always_on\n---\n检查权限边界。');
+  // undefined 会在 JSON 序列化时省略，覆盖测试客户端默认关闭规则注入的设置。
+  const uncommitted = /^审查范围：.*未提交.*staged.*unstaged.*untracked/;
+  for (const [options, scope, requirement] of [
+    [{ inject_rules: undefined }, uncommitted, '检查权限边界。'],
+    [{ prompt: '检查异常处理。' }, uncommitted, '检查异常处理。'],
+    [{ mode: 'base', base_branch: 'main', prompt: '检查兼容性。' }, /^审查范围：.*基准分支 main/, '检查兼容性。'],
+    [{ mode: 'commit', commit_sha: 'abc1234', prompt: '检查回归。' }, /^审查范围：.*提交 abc1234/, '检查回归。'],
+  ]) {
+    const result = await call('codex_review', options);
+    assert.equal(result.structuredContent.status, 'completed', result.content[0].text);
+    const args = readFixtureCalls(dir).at(-1);
+    assert.equal(args[0], 'review');
+    assert.equal(args.at(-1), '-');
+    assert.ok(!args.some((arg) => ['--uncommitted', '--base', '--commit'].includes(arg)));
+    const stdin = fs.readFileSync(path.join(dir, 'review-stdin.txt'), 'utf8');
+    assert.match(stdin, scope);
+    assert.ok(stdin.includes(requirement), stdin);
+  }
+});
+
+test('buildCodexArgs 应正确构造 exec / resume 参数并强制 stdin 传参', () => {
   const execArgs = buildCodexArgs({
     kind: 'exec',
     cwd: 'C:\\repo',
