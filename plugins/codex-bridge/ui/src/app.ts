@@ -5,6 +5,46 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 
+type ReasoningEffort = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+
+/** 可选推理强度（思考强度）档位与展示文案，覆盖本机 Codex 模型支持范围 */
+const REASONING_EFFORT_OPTIONS: Array<{ value: Exclude<ReasoningEffort, ''>; label: string }> = [
+  { value: 'low', label: 'low（快速）' },
+  { value: 'medium', label: 'medium（均衡）' },
+  { value: 'high', label: 'high（深度）' },
+  { value: 'xhigh', label: 'xhigh（超高）' },
+  { value: 'max', label: 'max（极限）' },
+  { value: 'ultra', label: 'ultra（超强含自动拆解）' },
+];
+
+/**
+ * 归一化推理强度值，空值或非法值统一归为空字符串（表示继承本机默认）
+ * @param value 原始值
+ * @returns 合法推理强度枚举或空字符串
+ */
+function normalizeReasoningEffort(value: unknown): ReasoningEffort {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  if (REASONING_EFFORT_OPTIONS.some((item) => item.value === normalized)) {
+    return normalized as Exclude<ReasoningEffort, ''>;
+  }
+  return '';
+}
+
+/**
+ * 渲染推理强度下拉框选项 HTML，供指挥发单与配置页共用
+ * @param selected 当前选中值
+ * @param inheritLabel 留空继承项的显示文案
+ * @returns option 标签 HTML 字符串
+ */
+function renderReasoningEffortOptions(selected: ReasoningEffort, inheritLabel: string): string {
+  const inheritOption = `<option value="" ${selected === '' ? 'selected' : ''}>${esc(inheritLabel)}</option>`;
+  const effortOptions = REASONING_EFFORT_OPTIONS.map(
+    (opt) =>
+      `<option value="${esc(opt.value)}" ${selected === opt.value ? 'selected' : ''}>${esc(opt.label)}</option>`,
+  ).join('');
+  return `${inheritOption}${effortOptions}`;
+}
+
 interface Preset {
   id: string;
   name: string;
@@ -13,15 +53,24 @@ interface Preset {
   sandbox: 'read-only' | 'workspace-write';
   worktree: boolean;
   model: string;
+  reasoningEffort?: ReasoningEffort;
   timeoutSec: number;
   promptPrefix: string;
+  schemaPreset?: string;
 }
 
 interface PluginConfig {
+  enableHooks: boolean;
+  slimRuntime: boolean;
+  ephemeral: boolean;
+  defaultSyncWaitSec: number;
   defaultModel: string;
+  defaultReasoningEffort?: ReasoningEffort;
   defaultSandbox: 'read-only' | 'workspace-write';
   defaultWorktree: boolean;
   defaultTimeoutSec: number;
+  defaultIdleTimeoutSec?: number;
+  autoCancelOnStall?: boolean;
   defaultCwd: string;
   skipGitRepoCheck: boolean;
   autoInjectRules?: boolean;
@@ -47,6 +96,10 @@ interface JobEvent {
 }
 
 interface JobItem {
+  slimRuntime?: boolean;
+  slimFallback?: boolean;
+  ephemeral?: boolean;
+  handoffToBackground?: boolean;
   id: string;
   kind: 'exec' | 'resume' | 'review';
   source: 'model' | 'manual';
@@ -71,6 +124,17 @@ interface JobItem {
   rolledBackAt?: string;
   threadId: string;
   elapsedSec: number;
+  idleSec?: number;
+  idleTimeoutSec?: number;
+  lastEventAt?: string;
+  updatedAt?: string;
+  stalled?: boolean;
+  stallCount?: number;
+  isSummary?: boolean;
+  schemaPreset?: string;
+  structuredResult?: unknown;
+  schemaError?: string;
+  noChangesWarning?: boolean;
   lastMessage: string;
   error: string;
   changedFiles: string[];
@@ -137,7 +201,14 @@ interface CodexProfile {
 type TabKey = 'dispatch' | 'monitor' | 'settings';
 type ScopeMode = 'conversation' | 'project' | 'all';
 
+const timelineModes = { concise: '简洁', default: '默认', detailed: '详细' } as const;
+type TimelineVerbosity = keyof typeof timelineModes;
+
 const state = {
+  // 轮询只替换任务数据，保留当前会话的档位和逐条展开记录。
+  timelineVerbosity: 'default' as TimelineVerbosity,
+  expandedTimelineKeys: new Set<string>(),
+  expandedTextBlocks: new Set<string>(),
   activeTab: 'dispatch' as TabKey,
   config: null as PluginConfig | null,
   codexProfile: null as CodexProfile | null,
@@ -155,7 +226,7 @@ const state = {
     cwd: '',
     prompt: '',
     model: '',
-    reasoningEffort: '' as '' | 'low' | 'medium' | 'high',
+    reasoningEffort: '' as ReasoningEffort,
     sandbox: 'workspace-write' as 'read-only' | 'workspace-write',
     worktree: false,
     mode: 'exec' as 'exec' | 'review',
@@ -168,16 +239,26 @@ const state = {
     skillInput: '',
   },
   settingsForm: {
+    enableHooks: true,
+    slimRuntime: true,
+    ephemeral: false,
+    defaultSyncWaitSec: 90,
     defaultModel: '',
+    defaultReasoningEffort: '' as ReasoningEffort,
     defaultSandbox: 'workspace-write' as 'read-only' | 'workspace-write',
     defaultWorktree: false,
     defaultTimeoutSec: 300,
+    defaultIdleTimeoutSec: 90,
+    autoCancelOnStall: false,
     defaultCwd: '',
     skipGitRepoCheck: false,
     autoInjectRules: true,
     excludedRulesText: '',
   },
   settingsDirty: false,
+  knownConversationJobIds: new Set<string>(),
+  hasInitializedJobSet: false,
+  userLockedSelection: false,
   resumeInput: '',
   confirmRollbackJobId: '',
   rollbackConflicts: [] as string[],
@@ -188,16 +269,88 @@ const state = {
   submitting: false,
   savingConfig: false,
   pollingInFlight: false,
+  pendingForceRefresh: false,
   canSendMessage: false,
   lastDashboardSignature: '',
   lastRenderedTab: '' as TabKey | '',
   lastRenderedJobId: '',
+  lastTimelineHtml: '',
+  lastDynamicBodyHtml: '',
+  lastJobListHtml: '',
+  skillsLoaded: false,
+  lastProfileFetchAt: 0,
+  pollTimer: 0 as number | undefined,
   promptDetailsOpen: true,
+  statusStripExpanded: false,
+  paneAdvancedOpen: false,
   toast: '',
   toastTimer: 0 as number | undefined,
 };
 
+/**
+ * 渲染统一风格的极简内联 SVG 图标（1.75px 描边、零外链请求，遵循 MCP App CSP 与无障碍规范）
+ * @param name 图标名称
+ * @param extraClass 附加样式类（如 ico-spin / ico-sm）
+ * @returns SVG HTML 字符串
+ */
+function renderIcon(
+  name:
+    | 'terminal'
+    | 'send'
+    | 'activity'
+    | 'sliders'
+    | 'refresh'
+    | 'user'
+    | 'cpu'
+    | 'clock'
+    | 'calendar'
+    | 'stethoscope'
+    | 'chevronDown'
+    | 'chevronUp'
+    | 'shield'
+    | 'folder',
+  extraClass = '',
+): string {
+  const cls = `ico ${extraClass}`.trim();
+  const paths: Record<typeof name, string> = {
+    terminal: '<polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line>',
+    send: '<line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>',
+    activity: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>',
+    sliders: '<line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line><line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line><line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line><line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line><line x1="17" y1="16" x2="23" y2="16"></line>',
+    refresh: '<polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>',
+    user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle>',
+    cpu: '<rect x="4" y="4" width="16" height="16" rx="2"></rect><rect x="9" y="9" width="6" height="6"></rect><line x1="9" y1="1" x2="9" y2="4"></line><line x1="15" y1="1" x2="15" y2="4"></line><line x1="9" y1="20" x2="9" y2="23"></line><line x1="15" y1="20" x2="15" y2="23"></line><line x1="20" y1="9" x2="23" y2="9"></line><line x1="20" y1="14" x2="23" y2="14"></line><line x1="1" y1="9" x2="4" y2="9"></line><line x1="1" y1="14" x2="4" y2="14"></line>',
+    clock: '<circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline>',
+    calendar: '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line>',
+    stethoscope: '<path d="M4.8 2.3A.3.3 0 1 0 5 2H4a2 2 0 0 0-2 2v5a6 6 0 0 0 6 6v0a6 6 0 0 0 6-6V4a2 2 0 0 0-2-2h-1a.2.2 0 1 0 .3.3"></path><path d="M8 15v1a6 6 0 0 0 6 6v0a6 6 0 0 0 6-6v-4"></path><circle cx="20" cy="10" r="2"></circle>',
+    chevronDown: '<polyline points="6 9 12 15 18 9"></polyline>',
+    chevronUp: '<polyline points="18 15 12 9 6 15"></polyline>',
+    shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>',
+    folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>',
+  };
+  return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name]}</svg>`;
+}
+
 const app = new App({ name: 'Codex Bridge Console', version: '0.1.0' }, {});
+
+/**
+ * 局部更新独立 Toast 节点，避免轻提示显隐触发整页 DOM 销毁重建
+ */
+function syncToastDom(): void {
+  let host = document.getElementById('toast-host');
+  if (!state.toast) {
+    if (host) host.remove();
+    return;
+  }
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'toast-host';
+    host.className = 'toast';
+    host.setAttribute('role', 'status');
+    document.body.appendChild(host);
+  }
+  host.textContent = state.toast;
+}
 
 /**
  * 显示底部轻提示消息
@@ -206,11 +359,91 @@ const app = new App({ name: 'Codex Bridge Console', version: '0.1.0' }, {});
 function showToast(message: string): void {
   state.toast = message;
   if (state.toastTimer) window.clearTimeout(state.toastTimer);
+  syncToastDom();
   state.toastTimer = window.setTimeout(() => {
     state.toast = '';
-    render();
+    syncToastDom();
   }, 2600);
-  render();
+}
+
+/** 详情区大文本块默认折叠阈值（字符数），避免数十万字日志一次性塞入 WebView 造成卡顿黑屏 */
+const MAX_INLINE_TEXT_CHARS = 12000;
+
+/**
+ * 渲染支持按需展开的大文本容器，超过阈值时默认截断并附带展开/收起按钮
+ * @param rawText 原始文本内容
+ * @param blockKey 唯一展开键（如 `${jobId}:lastMessage`）
+ * @param boxClass 容器 CSS 类名（result-box / doctor-box）
+ * @param scrollKey 滚动记忆键名
+ * @param extraStyle 附加行内样式
+ * @returns HTML 字符串
+ */
+function renderCappedTextBlock(
+  rawText: string,
+  blockKey: string,
+  boxClass: string,
+  scrollKey: string,
+  extraStyle = '',
+): string {
+  const text = String(rawText || '');
+  const isLong = text.length > MAX_INLINE_TEXT_CHARS;
+  const isExpanded = state.expandedTextBlocks.has(blockKey);
+  const displayText = isLong && !isExpanded ? `${text.slice(0, MAX_INLINE_TEXT_CHARS)}\n\n……（内容较长已折叠，点击下方按钮查看全部）` : text;
+  const sizeKb = Math.max(1, Math.ceil(text.length / 1024));
+  const styleAttr = extraStyle ? ` style="${extraStyle}"` : '';
+  const toggleBtn = isLong
+    ? `<button type="button" class="text-expand-btn" data-expand-text="${esc(blockKey)}">${
+        isExpanded ? '收起长文本' : `展开全部（约 ${sizeKb} KB）`
+      }</button>`
+    : '';
+  return `<div class="${boxClass}" data-scroll-key="${esc(scrollKey)}"${styleAttr}>${esc(displayText)}</div>${toggleBtn}`;
+}
+
+/**
+ * 将位于当前工作目录下的改动文件路径转为精简相对路径，减少狭长侧边栏的换行占用
+ * @param filePath 原始文件路径
+ * @param cwd 当前任务工作目录
+ * @returns 展示用的精简路径文案
+ */
+function formatRelativeFileLabel(filePath: string, cwd: string): string {
+  const unifiedFile = String(filePath || '').replace(/\\/g, '/');
+  const unifiedCwd = String(cwd || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!unifiedCwd) return unifiedFile;
+  const cmpFile = /^[a-zA-Z]:/.test(unifiedFile) ? unifiedFile.toLowerCase() : unifiedFile;
+  const cmpCwd = /^[a-zA-Z]:/.test(unifiedCwd) ? unifiedCwd.toLowerCase() : unifiedCwd;
+  if (cmpFile.startsWith(`${cmpCwd}/`)) {
+    return unifiedFile.slice(unifiedCwd.length + 1);
+  }
+  return unifiedFile;
+}
+
+/**
+ * 生成轻量级状态结构签名，避免每次轮询对数 MB 任务对象执行完整 JSON.stringify
+ * @param jobs 任务列表
+ * @param config 插件配置
+ * @param profile 本机档案
+ * @param activeCwd 当前项目目录
+ * @returns 轻量签名字符串
+ */
+function computeDashboardSignature(
+  jobs: JobItem[],
+  config: PluginConfig | null,
+  profile: CodexProfile | null,
+  activeCwd: string,
+): string {
+  const jobSig = jobs
+    .map(
+      (j) =>
+        `${j.id}:${j.status}:${j.elapsedSec}:${j.idleSec ?? 0}:${j.updatedAt || ''}:${j.events?.length ?? 0}:${j.changedFiles?.length ?? 0}:${j.lastMessage?.length ?? 0}:${j.rolledBack ? 1 : 0}:${j.stalled ? 1 : 0}:${j.isSummary ? 1 : 0}`,
+    )
+    .join('|');
+  const cfgSig = config
+    ? `${config.defaultModel}|${config.defaultReasoningEffort || ''}|${config.defaultSandbox}|${config.defaultSyncWaitSec}|${config.slimRuntime ? 1 : 0}|${config.enableHooks ? 1 : 0}`
+    : '';
+  const profileSig = profile
+    ? `${profile.defaultModel}|${profile.account?.email || ''}|${profile.usage?.updatedAt || ''}|${profile.usage?.primary?.usedPercent ?? -1}|${profile.usage?.secondary?.usedPercent ?? -1}`
+    : '';
+  return `${activeCwd}#${cfgSig}#${profileSig}#${jobSig}`;
 }
 
 /**
@@ -270,6 +503,9 @@ function applyPreset(presetId: string): void {
   state.dispatchForm.sandbox = preset.sandbox;
   state.dispatchForm.worktree = preset.worktree;
   state.dispatchForm.model = preset.model || state.config?.defaultModel || '';
+  state.dispatchForm.reasoningEffort = normalizeReasoningEffort(
+    preset.reasoningEffort || state.config?.defaultReasoningEffort || '',
+  );
   state.dispatchForm.timeoutSec = preset.timeoutSec || state.config?.defaultTimeoutSec || 300;
   render();
 }
@@ -282,10 +518,19 @@ function applyPreset(presetId: string): void {
 function syncSettingsForm(cfg: PluginConfig, force = false): void {
   if (!force && state.settingsDirty) return;
   state.settingsForm = {
+    // 旧配置缺少这些字段时沿用服务端默认值，保留显式设置的零秒等待。
+    enableHooks: cfg.enableHooks ?? true,
+    slimRuntime: cfg.slimRuntime ?? true,
+    ephemeral: cfg.ephemeral ?? false,
+    defaultSyncWaitSec: cfg.defaultSyncWaitSec ?? 90,
     defaultModel: cfg.defaultModel || '',
+    defaultReasoningEffort: normalizeReasoningEffort(cfg.defaultReasoningEffort),
     defaultSandbox: cfg.defaultSandbox === 'read-only' ? 'read-only' : 'workspace-write',
     defaultWorktree: Boolean(cfg.defaultWorktree),
     defaultTimeoutSec: cfg.defaultTimeoutSec || 300,
+    defaultIdleTimeoutSec:
+      typeof cfg.defaultIdleTimeoutSec === 'number' ? cfg.defaultIdleTimeoutSec : 90,
+    autoCancelOnStall: Boolean(cfg.autoCancelOnStall),
     defaultCwd: cfg.defaultCwd || '',
     skipGitRepoCheck: Boolean(cfg.skipGitRepoCheck),
     autoInjectRules: cfg.autoInjectRules !== false,
@@ -530,6 +775,11 @@ function ensurePaneConversationId(): string {
 function bindConversationScope(convId: string, convTitle = ''): void {
   const cleaned = String(convId || '').trim();
   if (!cleaned) return;
+  // 切换到新对话时清空旧的 boundJobIds 与选中项，防止面板复用残留上一个对话的任务
+  if (state.activeConversationId && state.activeConversationId !== cleaned) {
+    state.boundJobIds = [];
+    state.selectedJobId = '';
+  }
   state.activeConversationId = cleaned;
   if (convTitle && convTitle.trim()) {
     state.activeConversationTitle = convTitle.trim();
@@ -544,9 +794,12 @@ function bindConversationScope(convId: string, convTitle = ''): void {
 function getFilteredJobs(): JobItem[] {
   if (isConversationPane() || state.scopeMode === 'conversation') {
     return state.jobs.filter((j) => {
-      const matchConv =
-        Boolean(state.activeConversationId) && (j.conversationId || '') === state.activeConversationId;
-      const matchBound = state.boundJobIds.includes(j.id);
+      const jobConv = String(j.conversationId || '').trim();
+      const matchConv = Boolean(state.activeConversationId) && jobConv === state.activeConversationId;
+      // 仅允许放行未归属任务或同对话任务，杜绝 boundJobIds 穿透展示其他对话任务
+      const matchBound =
+        state.boundJobIds.includes(j.id) &&
+        (!jobConv || (Boolean(state.activeConversationId) && jobConv === state.activeConversationId));
       return matchConv || matchBound;
     });
   }
@@ -593,15 +846,41 @@ function removeSkillFromForm(name: string): void {
 }
 
 /**
- * 从 MCP Server 拉取最新配置与任务队列状态
+ * 从 MCP Server 按需拉取最新配置与任务队列状态（侧边栏仅拉本对话，大队列时非选中任务仅拉轻量摘要）
  */
-async function refreshDashboardState(forceRender = false): Promise<void> {
-  if (state.pollingInFlight) return;
+async function refreshDashboardState(
+  forceRender = false,
+  options?: { detailOnly?: boolean },
+): Promise<void> {
+  if (state.pollingInFlight) {
+    // 用户主动刷新或切换摘要任务撞上后台轮询时排队补刷，绝不静默丢弃
+    if (forceRender) state.pendingForceRefresh = true;
+    return;
+  }
   state.pollingInFlight = true;
   try {
+    const inPane = isConversationPane();
+    // 侧边栏发轮询前必须保证存在会话 ID（真实 ID 或临时 pane_xxx），绝不发出无过滤的全局查询
+    const paneConvId = inPane ? ensurePaneConversationId() : '';
+    const detailOnly = Boolean(options?.detailOnly);
+    const shouldIncludeSkills =
+      !detailOnly && (!state.skillsLoaded || (forceRender && state.activeTab === 'dispatch'));
+    const shouldIncludeProfile =
+      !detailOnly &&
+      (!state.codexProfile || forceRender || Date.now() - state.lastProfileFetchAt >= 30_000);
+    // 队列条数超过 8 条时才启用非选中任务摘要瘦身，小队列直接拿全量避免切任务等待二次请求
+    const useSummaryOnly = state.jobs.length > 8;
+
     const res = await app.callServerTool({
       name: 'app_get_dashboard_state',
-      arguments: {},
+      arguments: {
+        ...(inPane && paneConvId ? { conversation_id: paneConvId } : {}),
+        ...(inPane && state.boundJobIds.length > 0 ? { bound_job_ids: state.boundJobIds } : {}),
+        ...(state.selectedJobId ? { selected_job_id: state.selectedJobId } : {}),
+        summary_only: useSummaryOnly,
+        include_skills: shouldIncludeSkills,
+        include_profile: shouldIncludeProfile,
+      },
     });
     const sc = (
       res as {
@@ -615,14 +894,13 @@ async function refreshDashboardState(forceRender = false): Promise<void> {
       }
     ).structuredContent;
 
-    // 计算数据指纹：内容完全未变时跳过重绘，彻底避免空闲轮询导致页面抖动与滚动条跳顶
-    const nextSignature = JSON.stringify({
-      config: sc?.config || null,
-      jobs: sc?.jobs || [],
-      codexProfile: sc?.codexProfile || null,
-      activeProjectCwd: sc?.activeProjectCwd || '',
-      availableSkills: sc?.availableSkills || [],
-    });
+    const nextJobs = Array.isArray(sc?.jobs) ? sc.jobs : state.jobs;
+    const nextConfig = sc?.config || state.config;
+    const nextProfile = sc?.codexProfile || state.codexProfile;
+    const nextActiveCwd = sc?.activeProjectCwd || state.activeProjectCwd;
+
+    // 计算轻量结构签名：内容未变时直接跳过 DOM 更新，避免空闲轮询触发重绘
+    const nextSignature = computeDashboardSignature(nextJobs, nextConfig, nextProfile, nextActiveCwd);
     if (!forceRender && nextSignature === state.lastDashboardSignature) {
       return;
     }
@@ -630,9 +908,11 @@ async function refreshDashboardState(forceRender = false): Promise<void> {
 
     if (sc?.codexProfile) {
       state.codexProfile = sc.codexProfile;
+      state.lastProfileFetchAt = Date.now();
     }
     if (Array.isArray(sc?.availableSkills)) {
       state.availableSkills = sc.availableSkills;
+      state.skillsLoaded = true;
     }
     if (sc?.activeProjectCwd && !state.activeProjectCwd) {
       syncDefaultProjectFilter(sc.activeProjectCwd);
@@ -644,36 +924,82 @@ async function refreshDashboardState(forceRender = false): Promise<void> {
       if (firstLoad) {
         state.dispatchForm.cwd = state.activeProjectCwd || sc.config.defaultCwd || '';
         state.dispatchForm.model = sc.config.defaultModel || '';
+        state.dispatchForm.reasoningEffort = normalizeReasoningEffort(
+          sc.config.defaultReasoningEffort,
+        );
         state.dispatchForm.sandbox = sc.config.defaultSandbox;
         state.dispatchForm.worktree = sc.config.defaultWorktree;
         state.dispatchForm.timeoutSec = sc.config.defaultTimeoutSec;
         state.dispatchForm.skipGitRepoCheck = sc.config.skipGitRepoCheck;
       }
     }
+
+    const prevSelectedId = state.selectedJobId;
+    const prevTab = state.activeTab;
+
     if (Array.isArray(sc?.jobs)) {
-      const prevIds = new Set(state.jobs.map((j) => j.id));
       state.jobs = sc.jobs;
-      // 直接在当前视角子集中检测新启动任务，避免其他对话同窗口启动的新任务遮挡本对话任务
       const visible = getFilteredJobs();
-      const newlyStarted = visible.find((j) => j.status === 'running' && !prevIds.has(j.id));
-      if (newlyStarted) {
-        // 智能切单：仅当当前未选中任务或所选旧任务已结束时才自动切到新任务，避免打断正在盯盘的另一个运行中并行任务
-        const currentSelected = visible.find((j) => j.id === state.selectedJobId);
-        if (!currentSelected || currentSelected.status !== 'running') {
-          state.selectedJobId = newlyStarted.id;
+
+      if (!state.hasInitializedJobSet) {
+        // 首次加载只建立已知任务基线，避免把历史任务误当作新产生任务
+        for (const item of state.jobs) {
+          state.knownConversationJobIds.add(item.id);
         }
-        if (state.activeTab === 'dispatch' && newlyStarted.source === 'model') {
-          state.activeTab = 'monitor';
+        state.hasInitializedJobSet = true;
+      } else {
+        // 仅追踪本视角/本对话下新出现的 running 任务，不跨对话串单
+        const newlyStarted = visible.find(
+          (j) => j.status === 'running' && !state.knownConversationJobIds.has(j.id),
+        );
+        for (const item of state.jobs) {
+          state.knownConversationJobIds.add(item.id);
         }
-      } else if (visible.length > 0 && !visible.some((j) => j.id === state.selectedJobId)) {
+
+        if (newlyStarted) {
+          const currentSelected = visible.find((j) => j.id === state.selectedJobId);
+          // 仅当用户当前主动盯着另一条仍在运行的任务时保留其锁定，其余情况自动追踪新运行中任务
+          const viewingAnotherRunning =
+            state.userLockedSelection &&
+            Boolean(currentSelected) &&
+            currentSelected?.status === 'running' &&
+            currentSelected?.id !== newlyStarted.id;
+          if (!viewingAnotherRunning) {
+            state.selectedJobId = newlyStarted.id;
+            state.userLockedSelection = false;
+          }
+          if (state.activeTab === 'dispatch' && newlyStarted.source === 'model') {
+            state.activeTab = 'monitor';
+          }
+        }
+      }
+
+      if (visible.length > 0 && !visible.some((j) => j.id === state.selectedJobId)) {
         state.selectedJobId = visible[0].id;
+        state.userLockedSelection = false;
       }
     }
-    render();
+
+    // 停留在任务监工页且未切换选中任务时优先执行局部增量更新，避免每 2.5 秒销毁重建整棵 DOM 树
+    const canPatchMonitor =
+      !forceRender &&
+      prevTab === 'monitor' &&
+      state.activeTab === 'monitor' &&
+      prevSelectedId === state.selectedJobId &&
+      Boolean(state.selectedJobId) &&
+      patchMonitorInPlace();
+
+    if (!canPatchMonitor) {
+      render();
+    }
   } catch (err) {
     showToast(`刷新状态失败: ${(err as Error).message}`);
   } finally {
     state.pollingInFlight = false;
+    if (state.pendingForceRefresh) {
+      state.pendingForceRefresh = false;
+      void refreshDashboardState(true, { detailOnly: true });
+    }
   }
 }
 
@@ -992,7 +1318,7 @@ async function clearFinishedJobs(): Promise<void> {
 async function refreshLiveUsage(silent = false): Promise<void> {
   if (state.usageRefreshing) return;
   state.usageRefreshing = true;
-  render();
+  if (!silent) render();
   try {
     const res = await app.callServerTool({
       name: 'app_refresh_usage',
@@ -1002,7 +1328,27 @@ async function refreshLiveUsage(silent = false): Promise<void> {
       .structuredContent;
     if (sc?.codexProfile) {
       state.codexProfile = sc.codexProfile;
+      state.lastProfileFetchAt = Date.now();
       if (!silent) showToast('已从云端同步最新 5h / 周用量');
+      // 静默刷新仅在状态条存在时直接局部刷新状态条，避免整页重绘打断操作
+      const stripHost = document.querySelector('.status-strip-wrap');
+      if (silent && stripHost) {
+        const tmp = document.createElement('div');
+        tmp.innerHTML = renderStatusStrip().trim();
+        const nextStrip = tmp.firstElementChild;
+        if (nextStrip) {
+          stripHost.replaceWith(nextStrip);
+          const toggleBtn = document.getElementById('btn-toggle-status-strip');
+          if (toggleBtn) {
+            toggleBtn.onclick = () => {
+              state.statusStripExpanded = !state.statusStripExpanded;
+              render();
+            };
+          }
+          return;
+        }
+      }
+      render();
     } else if (!silent) {
       showToast(sc?.error || '实时刷新用量失败，当前显示本地快照');
     }
@@ -1010,7 +1356,7 @@ async function refreshLiveUsage(silent = false): Promise<void> {
     if (!silent) showToast(`实时刷新用量失败: ${(err as Error).message}`);
   } finally {
     state.usageRefreshing = false;
-    render();
+    if (!silent) render();
   }
 }
 
@@ -1045,10 +1391,18 @@ async function saveSettingsFromDom(): Promise<void> {
   // 先从当前双向绑定状态采集待保存数据，再切换 savingConfig 状态重绘按钮
   const f = state.settingsForm;
   const patch = {
+    enableHooks: f.enableHooks,
+    slimRuntime: f.slimRuntime,
+    ephemeral: f.ephemeral,
+    defaultSyncWaitSec: f.defaultSyncWaitSec,
     defaultModel: f.defaultModel.trim(),
+    defaultReasoningEffort: normalizeReasoningEffort(f.defaultReasoningEffort),
     defaultSandbox: f.defaultSandbox === 'read-only' ? 'read-only' : 'workspace-write',
     defaultWorktree: Boolean(f.defaultWorktree),
     defaultTimeoutSec: Number(f.defaultTimeoutSec) || 300,
+    defaultIdleTimeoutSec:
+      Number.isFinite(Number(f.defaultIdleTimeoutSec)) ? Number(f.defaultIdleTimeoutSec) : 90,
+    autoCancelOnStall: Boolean(f.autoCancelOnStall),
     defaultCwd: f.defaultCwd.trim(),
     skipGitRepoCheck: Boolean(f.skipGitRepoCheck),
     autoInjectRules: Boolean(f.autoInjectRules),
@@ -1086,11 +1440,173 @@ async function saveSettingsFromDom(): Promise<void> {
 }
 
 /**
- * 渲染指挥发单标签页
+ * 渲染指挥发单页的运行参数与技能挂载表单体（供全屏右栏与会话侧栏渐进披露共用）
+ */
+function renderDispatchAdvancedFields(): string {
+  const f = state.dispatchForm;
+  return `
+    <div class="field-grid-2">
+      <div class="field">
+        <label for="in-model">模型覆盖</label>
+        <input id="in-model" type="text" list="codex-models-list" value="${esc(f.model)}" placeholder="${esc(state.codexProfile?.defaultModel || '例如 gpt-5.3-codex')}" />
+        <div class="field-hint" title="留空继承本机默认：${esc(state.codexProfile?.defaultModel || '未配置')}">留空继承：${esc(state.codexProfile?.defaultModel || '未配置')}</div>
+      </div>
+      <div class="field">
+        <label for="in-effort">推理强度</label>
+        <select id="in-effort">
+          ${renderReasoningEffortOptions(
+            f.reasoningEffort,
+            `继承本机 (${state.codexProfile?.reasoningEffort || '默认'})`,
+          )}
+        </select>
+        <div class="field-hint">简单改码用 medium，复杂排障用 high+</div>
+      </div>
+    </div>
+
+    <div class="field-grid-2">
+      <div class="field">
+        <label for="in-sandbox">沙箱权限</label>
+        <select id="in-sandbox" ${f.mode === 'review' ? 'disabled' : ''}>
+          <option value="workspace-write" ${f.sandbox === 'workspace-write' ? 'selected' : ''}>workspace-write（可写）</option>
+          <option value="read-only" ${f.sandbox === 'read-only' ? 'selected' : ''}>read-only（只读）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="in-timeout">超时秒数</label>
+        <input id="in-timeout" type="number" min="30" max="1800" value="${esc(f.timeoutSec)}" />
+      </div>
+    </div>
+
+    <div class="form-section">
+      <div class="field">
+        <label for="in-skill-picker">挂载领域技能（可选）</label>
+        <div class="skill-picker-row">
+          <div class="skill-combobox">
+            <input id="in-skill-picker" type="text" autocomplete="off" value="${esc(f.skillInput)}" placeholder="搜索或输入技能名..." />
+            <div id="skill-dropdown" class="skill-dropdown hidden" role="listbox"></div>
+          </div>
+          <button id="btn-add-skill" type="button" class="btn">添加</button>
+        </div>
+        <div class="field-hint">自动注入技能只读规范与脚本绝对路径</div>
+        ${
+          f.skills.length > 0
+            ? `<div class="skill-chip-row">
+                ${f.skills
+                  .map(
+                    (s) =>
+                      `<span class="skill-chip">$${esc(s)} <button type="button" class="skill-chip-remove" data-remove-skill="${esc(s)}" aria-label="移除技能 ${esc(s)}" title="移除该技能">×</button></span>`,
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+      </div>
+    </div>
+
+    ${
+      f.mode === 'exec'
+        ? `<div class="toggle-grid">
+            <label class="toggle-tile"><input id="in-worktree" type="checkbox" ${f.worktree ? 'checked' : ''} /><span>Git Worktree 隔离</span></label>
+            <label class="toggle-tile"><input id="in-skip-git" type="checkbox" ${f.skipGitRepoCheck ? 'checked' : ''} /><span>允许非 Git 目录</span></label>
+          </div>`
+        : ''
+    }
+  `;
+}
+
+/**
+ * 渲染指挥发单标签页（全屏：左右双卡各自独立滚动；会话侧栏：精简单卡 + 渐进披露参数，提交按钮常驻底端）
  */
 function renderDispatchView(): string {
   const presets = state.config?.presets || [];
   const f = state.dispatchForm;
+  const activePreset = presets.find((p) => p.id === state.selectedPresetId) || presets[0];
+
+  const reviewExtra =
+    f.mode === 'review'
+      ? `
+      <div class="field-grid-2">
+        <div class="field">
+          <label for="in-review-mode">审查范围</label>
+          <select id="in-review-mode">
+            <option value="uncommitted" ${f.reviewMode === 'uncommitted' ? 'selected' : ''}>未提交改动 (--uncommitted)</option>
+            <option value="base" ${f.reviewMode === 'base' ? 'selected' : ''}>对比基准分支 (--base)</option>
+            <option value="commit" ${f.reviewMode === 'commit' ? 'selected' : ''}>指定提交 (--commit)</option>
+          </select>
+        </div>
+        ${
+          f.reviewMode === 'base'
+            ? `<div class="field"><label for="in-base-branch">基准分支名</label><input id="in-base-branch" type="text" value="${esc(f.baseBranch)}" placeholder="例如 main" /></div>`
+            : f.reviewMode === 'commit'
+              ? `<div class="field"><label for="in-commit-sha">Commit SHA</label><input id="in-commit-sha" type="text" value="${esc(f.commitSha)}" placeholder="例如 HEAD~1" /></div>`
+              : ''
+        }
+      </div>
+    `
+      : '';
+
+  const submitFooterHtml = `
+    <div class="card-footer">
+      <span class="brand-sub">${f.mode === 'review' ? '将以只读模式发起审查' : '后台异步运行，自动切至监工'}</span>
+      <button id="btn-submit-task" type="button" class="btn btn-primary" ${state.submitting ? 'disabled' : ''}>
+        ${renderIcon('send', 'ico-sm')}
+        ${state.submitting ? '正在派发...' : f.mode === 'review' ? '启动 Codex 审查' : '派发给 Codex 执行'}
+      </button>
+    </div>
+  `;
+
+  if (isConversationPane()) {
+    const effectiveModel = f.model || state.codexProfile?.defaultModel || '默认模型';
+    const effectiveEffort = f.reasoningEffort || state.codexProfile?.reasoningEffort || '默认';
+    const paramSummary = `${effectiveModel} · 思考 ${effectiveEffort} · ${f.sandbox} · ${f.timeoutSec}s${
+      f.skills.length > 0 ? ` · 技能 ${f.skills.length}` : ''
+    }${f.worktree ? ' · Worktree' : ''}`;
+
+    const presetPillsHtml = presets
+      .map(
+        (p) => `
+        <button type="button" class="preset-pill" aria-pressed="${state.selectedPresetId === p.id ? 'true' : 'false'}" data-preset="${esc(p.id)}">
+          ${esc(p.name)}
+        </button>
+      `,
+      )
+      .join('');
+
+    return `
+      <div class="card pane-card">
+        <div class="card-title">
+          <span class="card-title-left">${renderIcon('send')} 快捷发单</span>
+          <span class="badge badge-muted">${f.mode === 'review' ? '代码审查' : '执行模式'}</span>
+        </div>
+
+        <div class="card-scroll" data-scroll-key="dispatch-main-scroll">
+          <div class="preset-pills" role="group" aria-label="任务预设">${presetPillsHtml}</div>
+          ${activePreset ? `<div class="preset-active-desc">${esc(activePreset.description)}</div>` : ''}
+
+          <div class="field">
+            <label for="in-cwd">目标工作目录</label>
+            <input id="in-cwd" type="text" value="${esc(f.cwd)}" placeholder="例如 D:\\projects\\my-app" />
+          </div>
+
+          ${reviewExtra}
+
+          <div class="field">
+            <label for="in-prompt">${f.mode === 'review' ? '附加审查重点（可选）' : '发给 GPT（Codex）的任务指令'}</label>
+            <textarea id="in-prompt" placeholder="描述清楚目标文件、需求边界和需要运行的测试命令...">${esc(f.prompt)}</textarea>
+          </div>
+
+          <button id="btn-toggle-pane-advanced" type="button" class="advanced-toggle-bar" aria-expanded="${state.paneAdvancedOpen ? 'true' : 'false'}">
+            <span class="advanced-toggle-summary" title="${esc(paramSummary)}">${renderIcon('sliders', 'ico-sm')} ${esc(paramSummary)}</span>
+            <span class="advanced-toggle-action">${state.paneAdvancedOpen ? '收起参数' : '调整参数'} ${renderIcon(state.paneAdvancedOpen ? 'chevronUp' : 'chevronDown', 'ico-sm')}</span>
+          </button>
+
+          ${state.paneAdvancedOpen ? `<div class="pane-advanced-body">${renderDispatchAdvancedFields()}</div>` : ''}
+        </div>
+
+        ${submitFooterHtml}
+      </div>
+    `;
+  }
 
   const presetsHtml = presets
     .map(
@@ -1103,118 +1619,309 @@ function renderDispatchView(): string {
     )
     .join('');
 
-  const reviewExtra =
-    f.mode === 'review'
-      ? `
-      <div class="field-row">
-        <div class="field">
-          <label for="in-review-mode">审查范围</label>
-          <select id="in-review-mode">
-            <option value="uncommitted" ${f.reviewMode === 'uncommitted' ? 'selected' : ''}>未提交改动 (--uncommitted)</option>
-            <option value="base" ${f.reviewMode === 'base' ? 'selected' : ''}>对比基准分支 (--base)</option>
-            <option value="commit" ${f.reviewMode === 'commit' ? 'selected' : ''}>指定提交 (--commit)</option>
-          </select>
+  return `
+    <div class="dispatch-layout">
+      <div class="card pane-card">
+        <div class="card-title">
+          <span class="card-title-left">${renderIcon('send')} 任务预设与指令</span>
+          <span class="badge badge-muted">${f.mode === 'review' ? '代码审查模式' : '执行模式'}</span>
         </div>
-        ${
-          f.reviewMode === 'base'
-            ? `<div class="field"><label for="in-base-branch">基准分支名</label><input id="in-base-branch" type="text" value="${esc(f.baseBranch)}" placeholder="例如 main" /></div>`
-            : ''
-        }
-        ${
-          f.reviewMode === 'commit'
-            ? `<div class="field"><label for="in-commit-sha">Commit SHA</label><input id="in-commit-sha" type="text" value="${esc(f.commitSha)}" placeholder="例如 HEAD~1" /></div>`
-            : ''
-        }
+
+        <div class="card-scroll" data-scroll-key="dispatch-main-scroll">
+          <div class="preset-grid">${presetsHtml}</div>
+
+          <div class="field">
+            <label for="in-cwd">目标工作目录</label>
+            <input id="in-cwd" type="text" value="${esc(f.cwd)}" placeholder="例如 D:\\projects\\my-app" />
+            <div class="field-hint">填写工作区绝对路径，留空时无法派发</div>
+          </div>
+
+          ${reviewExtra}
+
+          <div class="field">
+            <label for="in-prompt">${f.mode === 'review' ? '附加审查重点（可选）' : '发给 GPT（Codex）的任务指令'}</label>
+            <textarea id="in-prompt" class="dispatch-prompt-area" placeholder="描述清楚目标文件、需求边界和需要运行的测试命令...">${esc(f.prompt)}</textarea>
+          </div>
+        </div>
+      </div>
+
+      <div class="card pane-card">
+        <div class="card-title">
+          <span class="card-title-left">${renderIcon('sliders')} 运行参数与挂载</span>
+        </div>
+
+        <div class="card-scroll" data-scroll-key="dispatch-side-scroll">
+          ${renderDispatchAdvancedFields()}
+        </div>
+
+        ${submitFooterHtml}
+      </div>
+    </div>
+  `;
+}
+
+/**
+ * 生成指定任务的执行步骤时间线 HTML（供全量渲染与局部增量更新共用）
+ * @param selected 当前选中的任务
+ * @returns 时间线列表内部 HTML
+ */
+function buildTimelineHtml(selected: JobItem): string {
+  // 服务端用 lifecycle 表示启动、结束和回滚，简洁档只保留阶段事件及文件摘要。
+  const mode = state.timelineVerbosity;
+  const occurrences = new Map<string, number>();
+  const rows: string[] = [];
+  for (const ev of selected.events || []) {
+    if (mode === 'concise' && !['lifecycle', 'stall', 'error', 'file'].includes(ev.type)) continue;
+
+    // 事件没有独立 ID，按时间、类型、标题和同毫秒出现次数区分，避免倒序新增时展开错行。
+    const identity = JSON.stringify([selected.id, ev.ts, ev.type, ev.title]);
+    const count = occurrences.get(identity) ?? 0;
+    occurrences.set(identity, count + 1);
+    const key = `${identity}:${count}`;
+    const toggle = mode === 'default' && Boolean(ev.detail);
+    const expanded = mode === 'detailed' || (toggle && state.expandedTimelineKeys.has(key));
+    const head = `<span class="timeline-title" title="${esc(ev.title)}">${esc(ev.title)}</span>
+      <span class="timeline-time">${esc(formatShortTime(ev.ts))}</span>`;
+    rows.push(`<div class="timeline-item type-${esc(ev.type)}">
+      ${toggle
+        ? `<button type="button" class="timeline-head" data-event-key="${esc(key)}" aria-expanded="${expanded}">${head}</button>`
+        : `<div class="timeline-head">${head}</div>`}
+      ${expanded && ev.detail ? `<div class="timeline-detail">${esc(ev.detail)}</div>` : ''}
+    </div>`);
+  }
+  return (
+    rows.reverse().join('') ||
+    `<div class="empty-state">${selected.isSummary ? '正在加载任务详情...' : '等待事件流...'}</div>`
+  );
+}
+
+/**
+ * 生成任务详情头部状态徽章与操作按钮 HTML
+ * @param selected 当前选中的任务
+ * @returns 头部操作区 HTML
+ */
+function buildDetailHeadBadgesHtml(selected: JobItem): string {
+  const canRollback =
+    selected.status !== 'running' &&
+    !selected.rolledBack &&
+    !selected.worktree &&
+    selected.changedFiles.length > 0 &&
+    Boolean(selected.checkpoint?.isGitRepo);
+
+  return `
+    <span class="badge badge-${esc(selected.status)}">${selected.status === 'running' ? '<span class="pulse-dot" aria-hidden="true"></span>' : ''}${esc(selected.status)} (${esc(selected.elapsedSec)}s)</span>
+    ${selected.stalled && selected.status === 'running' ? `<span class="badge badge-warn">静默 ${esc(selected.idleSec ?? 0)}s 疑似停滞</span>` : ''}
+    ${selected.slimFallback ? '<span class="badge badge-warn">精简回退</span>' : selected.slimRuntime ? '<span class="badge">精简模式</span>' : ''}
+    ${selected.ephemeral ? '<span class="badge">临时会话</span>' : ''}
+    ${selected.handoffToBackground ? '<span class="badge">同步转后台</span>' : ''}
+    ${selected.noChangesWarning ? `<span class="badge badge-warn">空改动</span>` : ''}
+    ${selected.rolledBack ? `<span class="badge badge-rolledback">已回滚</span>` : ''}
+    ${
+      selected.status === 'running'
+        ? `<button id="btn-cancel-job" type="button" class="btn btn-danger">终止任务</button>`
+        : ''
+    }
+    ${
+      canRollback
+        ? `<button id="btn-rollback-job" type="button" class="btn btn-danger" ${state.rollingBackJobId === selected.id ? 'disabled' : ''}>回滚本次改动</button>`
+        : ''
+    }
+  `;
+}
+
+/**
+ * 生成任务详情中时间线下方动态区块 HTML（改动文件、Diff 统计、告警、错误、结构化输出、最终汇报与返工区）
+ * @param selected 当前选中的任务
+ * @returns 动态结果区块 HTML
+ */
+function buildMonitorDynamicBodyHtml(selected: JobItem): string {
+  const filesHtml =
+    selected.changedFiles.length > 0
+      ? `
+      <div style="margin-top:10px;">
+        <div style="font-size:12px;font-weight:600;color:var(--fg-2);">改动文件（点击在 Antigravity 打开）</div>
+        <div class="file-chips">
+          ${selected.changedFiles
+            .map((fp) => {
+              const label = formatRelativeFileLabel(fp, selected.cwd);
+              return `<button type="button" class="file-chip" data-open-file="${esc(fp)}" title="${esc(fp)}">${esc(label)}</button>`;
+            })
+            .join('')}
+        </div>
       </div>
     `
       : '';
 
-  return `
-    <div class="card">
-      <div class="card-title">
-        <span>1. 选择任务预设</span>
-        <span class="badge badge-muted">${f.mode === 'review' ? '代码审查模式' : '执行模式'}</span>
-      </div>
-      <div class="preset-grid">${presetsHtml}</div>
+  const diffStatHtml = selected.gitDiffStat
+    ? `<div style="margin-top:10px;"><div style="font-size:12px;font-weight:600;color:var(--fg-2);margin-bottom:4px;">真实 Git Diff 统计</div>${renderCappedTextBlock(
+        selected.gitDiffStat,
+        `${selected.id}:diffStat`,
+        'doctor-box',
+        'box-diff-stat',
+      )}</div>`
+    : '';
 
-      <div class="field">
-        <label for="in-cwd">目标工作目录（绝对路径）</label>
-        <input id="in-cwd" type="text" value="${esc(f.cwd)}" placeholder="例如 D:\\projects\\my-app" />
-      </div>
+  const stallWarnHtml =
+    selected.stalled && selected.status === 'running'
+      ? `<div class="warn-banner" style="margin-top:10px;"><strong>疑似停滞告警：</strong>已连续 ${esc(selected.idleSec ?? 0)} 秒未收到新输出（累计 ${esc(selected.stallCount || 1)} 次）。可观察终端进展，或点击右上角「终止任务」。</div>`
+      : '';
 
-      ${reviewExtra}
+  const noChangesWarnHtml = selected.noChangesWarning
+    ? `<div class="warn-banner" style="margin-top:10px;"><strong>空改动提醒：</strong>本次写码任务正常结束但未检测到文件变动。若 GPT 仅输出了文字方案，可在下方直接下达 <code>codex resume</code> 指令要求落盘修改。</div>`
+    : '';
 
-      <div class="field">
-        <label for="in-prompt">${f.mode === 'review' ? '附加审查重点（可选）' : '发给 GPT（Codex）的任务指令'}</label>
-        <textarea id="in-prompt" placeholder="描述清楚目标文件、需求边界和需要运行的测试命令...">${esc(f.prompt)}</textarea>
-      </div>
+  const errorHtml = selected.error
+    ? `<div style="margin-top:10px;"><div style="font-size:12px;font-weight:600;color:var(--err-fg);">错误信息</div>${renderCappedTextBlock(
+        selected.error,
+        `${selected.id}:error`,
+        'result-box',
+        'box-error',
+      )}</div>`
+    : '';
 
-      <div class="field-row">
+  const structuredHtml = selected.structuredResult
+    ? `<details style="margin-top:10px;" open>
+        <summary style="font-size:12px;font-weight:600;color:var(--fg-2);cursor:pointer;">结构化契约输出（${esc(selected.schemaPreset || 'custom')}）</summary>
+        ${renderCappedTextBlock(
+          JSON.stringify(selected.structuredResult, null, 2),
+          `${selected.id}:structured`,
+          'doctor-box',
+          'box-structured-result',
+          'margin-top:4px;',
+        )}
+      </details>`
+    : selected.schemaError
+      ? `<div class="warn-banner" style="margin-top:10px;"><strong>结构化契约解析警告：</strong>${esc(selected.schemaError)}</div>`
+      : '';
+
+  const lastMessageHtml = selected.lastMessage
+    ? `<div style="margin-top:10px;"><div style="font-size:12px;font-weight:600;color:var(--fg-2);margin-bottom:4px;">Codex 最终汇报</div>${renderCappedTextBlock(
+        selected.lastMessage,
+        `${selected.id}:lastMessage`,
+        'result-box',
+        'box-last-message',
+      )}</div>`
+    : '';
+
+  const resumeHtml =
+    selected.status !== 'running'
+      ? `
+      <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--bd-2);">
         <div class="field">
-          <label for="in-model">模型覆盖（留空继承本机默认：${esc(state.codexProfile?.defaultModel || '未配置')}）</label>
-          <input id="in-model" type="text" list="codex-models-list" value="${esc(f.model)}" placeholder="${esc(state.codexProfile?.defaultModel || '例如 gpt-5.3-codex')}" />
+          <label for="in-resume">直接向该会话下达返工 / 追问指令（codex resume）</label>
+          <textarea id="in-resume" style="min-height:64px;" placeholder="例如：补上边界条件的单元测试，并修复空指针风险...">${esc(state.resumeInput)}</textarea>
         </div>
-        <div class="field">
-          <label for="in-effort">推理强度（可选）</label>
-          <select id="in-effort">
-            <option value="" ${f.reasoningEffort === '' ? 'selected' : ''}>继承本机 (${esc(state.codexProfile?.reasoningEffort || '默认')})</option>
-            <option value="low" ${f.reasoningEffort === 'low' ? 'selected' : ''}>low（快速）</option>
-            <option value="medium" ${f.reasoningEffort === 'medium' ? 'selected' : ''}>medium（均衡）</option>
-            <option value="high" ${f.reasoningEffort === 'high' ? 'selected' : ''}>high（深度）</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="in-sandbox">沙箱权限</label>
-          <select id="in-sandbox" ${f.mode === 'review' ? 'disabled' : ''}>
-            <option value="workspace-write" ${f.sandbox === 'workspace-write' ? 'selected' : ''}>workspace-write（允许修改工作区）</option>
-            <option value="read-only" ${f.sandbox === 'read-only' ? 'selected' : ''}>read-only（只读分析）</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="in-timeout">超时秒数</label>
-          <input id="in-timeout" type="number" min="30" max="1800" value="${esc(f.timeoutSec)}" />
+        <div class="btn-row">
+          <button id="btn-resume-job" type="button" class="btn btn-primary" ${state.submitting ? 'disabled' : ''}>继续返工</button>
+          ${
+            state.canSendMessage
+              ? `<button id="btn-send-main-review" type="button" class="btn">一键交给主模型验收</button>`
+              : `<span class="brand-sub">（全屏视图无对话上下文，验收按钮在右侧边栏可用）</span>`
+          }
         </div>
       </div>
+    `
+      : '';
 
-      <div class="field">
-        <label for="in-skill-picker">挂载领域技能（可选，自动注入只读规范与脚本绝对路径）</label>
-        <div class="skill-picker-row">
-          <div class="skill-combobox">
-            <input id="in-skill-picker" type="text" autocomplete="off" value="${esc(f.skillInput)}" placeholder="输入或选择技能名，例如 rpx-to-ureport" />
-            <div id="skill-dropdown" class="skill-dropdown hidden" role="listbox"></div>
+  return `${filesHtml}${diffStatHtml}${stallWarnHtml}${noChangesWarnHtml}${errorHtml}${structuredHtml}${lastMessageHtml}${resumeHtml}`;
+}
+
+/**
+ * 局部增量更新任务监工页动态区域（状态徽章、时间线、结果块），避免轮询时整页销毁重建 DOM
+ * @returns 是否成功完成局部更新；若骨架不存在则返回 false 以回退全量 render()
+ */
+function patchMonitorInPlace(): boolean {
+  const headBadgesEl = document.getElementById('monitor-detail-head-badges');
+  const timelineEl = document.getElementById('monitor-timeline-list');
+  const dynamicBodyEl = document.getElementById('monitor-detail-body-dynamic');
+  if (!headBadgesEl || !timelineEl || !dynamicBodyEl) {
+    return false;
+  }
+
+  const filteredJobs = getFilteredJobs();
+  const selected = filteredJobs.find((j) => j.id === state.selectedJobId) || filteredJobs[0] || null;
+  if (!selected) return false;
+
+  // 1. 更新顶栏运行中任务计数徽章
+  const runningCount = filteredJobs.filter((j) => j.status === 'running').length;
+  const navPillEl = document.getElementById('nav-running-count');
+  if (navPillEl) {
+    if (runningCount > 0) {
+      navPillEl.textContent = String(runningCount);
+      navPillEl.style.display = '';
+    } else {
+      navPillEl.style.display = 'none';
+    }
+  }
+
+  // 2. 更新详情头部徽章与操作按钮
+  headBadgesEl.innerHTML = buildDetailHeadBadgesHtml(selected);
+
+  // 3. 仅当时间线内容发生变化时更新，并保留滚动条位置
+  const nextTimelineHtml = buildTimelineHtml(selected);
+  if (nextTimelineHtml !== state.lastTimelineHtml) {
+    const prevTop = timelineEl.scrollTop;
+    timelineEl.innerHTML = nextTimelineHtml;
+    timelineEl.scrollTop = prevTop;
+    state.lastTimelineHtml = nextTimelineHtml;
+  }
+
+  // 4. 仅当下方结果/文件/返工区块变化时更新，且避免覆盖正在输入中的返工框
+  const nextDynamicHtml = buildMonitorDynamicBodyHtml(selected);
+  const resumeEl = document.getElementById('in-resume') as HTMLTextAreaElement | null;
+  const isTypingResume = Boolean(resumeEl && document.activeElement === resumeEl);
+  if (nextDynamicHtml !== state.lastDynamicBodyHtml && !isTypingResume) {
+    const nestedScrolls = new Map<string, number>();
+    dynamicBodyEl.querySelectorAll<HTMLElement>('[data-scroll-key]').forEach((el) => {
+      const key = el.dataset.scrollKey;
+      if (key) nestedScrolls.set(key, el.scrollTop);
+    });
+    dynamicBodyEl.innerHTML = nextDynamicHtml;
+    dynamicBodyEl.querySelectorAll<HTMLElement>('[data-scroll-key]').forEach((el) => {
+      const key = el.dataset.scrollKey;
+      if (key && nestedScrolls.has(key)) el.scrollTop = nestedScrolls.get(key) || 0;
+    });
+    state.lastDynamicBodyHtml = nextDynamicHtml;
+  }
+
+  // 5. 全屏视图下按需局部刷新左侧任务队列项（保留滚动位置）
+  const jobListEl = document.getElementById('monitor-job-list');
+  if (jobListEl) {
+    const nextListHtml = filteredJobs
+      .map(
+        (j) => `
+      <button type="button" class="job-item ${j.id === selected.id ? 'active' : ''}" data-job-id="${esc(j.id)}">
+        <div class="job-item-head">
+          <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
+            <span class="badge badge-${esc(j.status)}">${j.status === 'running' ? '<span class="pulse-dot" aria-hidden="true"></span>' : ''}${esc(j.status)}</span>
+            ${j.stalled && j.status === 'running' ? `<span class="badge badge-warn">疑似停滞</span>` : ''}
+            ${j.noChangesWarning ? `<span class="badge badge-warn">未改文件</span>` : ''}
+            ${j.rolledBack ? `<span class="badge badge-rolledback">已回滚</span>` : ''}
           </div>
-          <button id="btn-add-skill" type="button" class="btn">添加技能</button>
+          <span class="badge badge-muted">${j.source === 'manual' ? '手动发单' : '主模型派发'} · ${esc(j.kind)}</span>
         </div>
+        <div class="job-prompt-preview">${esc(j.prompt || '(代码审查)')}</div>
         ${
-          f.skills.length > 0
-            ? `<div class="skill-chip-row">
-                ${f.skills
-                  .map(
-                    (s) =>
-                      `<span class="skill-chip">$${esc(s)} <button type="button" class="skill-chip-remove" data-remove-skill="${esc(s)}" title="移除该技能">×</button></span>`,
-                  )
-                  .join('')}
-              </div>`
+          j.skills && j.skills.length > 0
+            ? `<div class="skill-chip-row" style="margin-top:4px;">${j.skills.map((s) => `<span class="badge badge-muted">skill: ${esc(s)}</span>`).join('')}</div>`
             : ''
         }
-      </div>
+        <div class="job-meta" title="${esc(j.cwd)}">${esc(j.elapsedSec)}s · ${esc(j.cwd)}</div>
+      </button>
+    `,
+      )
+      .join('');
+    if (nextListHtml !== state.lastJobListHtml) {
+      const prevListTop = jobListEl.scrollTop;
+      jobListEl.innerHTML = nextListHtml;
+      jobListEl.scrollTop = prevListTop;
+      state.lastJobListHtml = nextListHtml;
+      bindJobListClickEvents();
+    }
+  }
 
-      <div class="checkbox-row">
-        ${
-          f.mode === 'exec'
-            ? `<label class="checkbox-label"><input id="in-worktree" type="checkbox" ${f.worktree ? 'checked' : ''} /> 使用独立 Git Worktree 隔离改动</label>
-               <label class="checkbox-label"><input id="in-skip-git" type="checkbox" ${f.skipGitRepoCheck ? 'checked' : ''} /> 允许在非 Git 目录运行</label>`
-            : ''
-        }
-      </div>
-
-      <div class="btn-row">
-        <button id="btn-submit-task" type="button" class="btn btn-primary" ${state.submitting ? 'disabled' : ''}>
-          ${state.submitting ? '正在派发...' : f.mode === 'review' ? '启动 Codex 审查' : '派发给 Codex 执行'}
-        </button>
-      </div>
-    </div>
-  `;
+  bindMonitorDetailActions(selected);
+  return true;
 }
 
 /**
@@ -1318,7 +2025,9 @@ function renderMonitorView(): string {
       <button type="button" class="job-item ${selected && j.id === selected.id ? 'active' : ''}" data-job-id="${esc(j.id)}">
         <div class="job-item-head">
           <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
-            <span class="badge badge-${esc(j.status)}">${esc(j.status)}</span>
+            <span class="badge badge-${esc(j.status)}">${j.status === 'running' ? '<span class="pulse-dot" aria-hidden="true"></span>' : ''}${esc(j.status)}</span>
+            ${j.stalled && j.status === 'running' ? `<span class="badge badge-warn">疑似停滞</span>` : ''}
+            ${j.noChangesWarning ? `<span class="badge badge-warn">未改文件</span>` : ''}
             ${j.rolledBack ? `<span class="badge badge-rolledback">已回滚</span>` : ''}
           </div>
           <span class="badge badge-muted">${j.source === 'manual' ? '手动发单' : '主模型派发'} · ${esc(j.kind)}</span>
@@ -1357,45 +2066,17 @@ function renderMonitorView(): string {
     `;
   }
 
-  const timelineHtml = (selected.events || [])
-    .slice()
-    .reverse()
-    .map(
-      (ev) => `
-      <div class="timeline-item type-${esc(ev.type)}">
-        <div class="timeline-head">
-          <span>${esc(ev.title)}</span>
-          <span class="timeline-time">${esc(formatShortTime(ev.ts))}</span>
-        </div>
-        ${ev.detail ? `<div class="timeline-detail">${esc(ev.detail)}</div>` : ''}
-      </div>
-    `,
-    )
-    .join('');
+  const mode = state.timelineVerbosity;
+  const timelineHtml = buildTimelineHtml(selected);
+  state.lastTimelineHtml = timelineHtml;
+  const dynamicBodyHtml = buildMonitorDynamicBodyHtml(selected);
+  state.lastDynamicBodyHtml = dynamicBodyHtml;
+  state.lastJobListHtml = listHtml;
 
-  const filesHtml =
-    selected.changedFiles.length > 0
-      ? `
-      <div style="margin-top:10px;">
-        <div style="font-size:12px;font-weight:600;color:var(--fg-2);">改动文件（点击在 Antigravity 打开）</div>
-        <div class="file-chips">
-          ${selected.changedFiles
-            .map(
-              (fp) =>
-                `<button type="button" class="file-chip" data-open-file="${esc(fp)}">${esc(fp)}</button>`,
-            )
-            .join('')}
-        </div>
-      </div>
-    `
-      : '';
-
-  const canRollback =
-    selected.status !== 'running' &&
-    !selected.rolledBack &&
-    !selected.worktree &&
-    selected.changedFiles.length > 0 &&
-    Boolean(selected.checkpoint?.isGitRepo);
+  // 用按下状态标识当前档位，便于键盘和读屏用户辨认。
+  const modeButtons = (Object.keys(timelineModes) as TimelineVerbosity[]).map((value) =>
+    `<button type="button" data-verbosity="${value}" aria-pressed="${mode === value}">${timelineModes[value]}</button>`
+  ).join('');
 
   const showRollbackConfirm = state.confirmRollbackJobId === selected.id;
   const hasConflicts = showRollbackConfirm && state.rollbackConflicts.length > 0;
@@ -1420,39 +2101,16 @@ function renderMonitorView(): string {
     `
     : '';
 
-  return `
-    <div class="monitor-layout">
-      <div class="card">
+  const detailCardHtml = `
+      <div class="card pane-card monitor-pane">
         <div class="card-title">
-          <span>任务队列（${filteredJobs.length}${!inConvPane && state.selectedProjectKey !== 'ALL' && filteredJobs.length !== state.jobs.length ? `/${state.jobs.length}` : ''}）</span>
-          <div class="btn-row">
-            <button id="btn-refresh-jobs" type="button" class="btn">刷新</button>
-            <button id="btn-clear-jobs" type="button" class="btn">${clearBtnLabel}</button>
-          </div>
-        </div>
-        ${projectFilterHtml}
-        <div class="job-list" data-scroll-key="job-list">${listHtml}</div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">
-          <span>任务详情 · ${esc(selected.id)}</span>
-          <div class="btn-row">
-            <span class="badge badge-${esc(selected.status)}">${esc(selected.status)} (${esc(selected.elapsedSec)}s)</span>
-            ${selected.rolledBack ? `<span class="badge badge-rolledback">已回滚</span>` : ''}
-            ${
-              selected.status === 'running'
-                ? `<button id="btn-cancel-job" type="button" class="btn btn-danger">终止任务</button>`
-                : ''
-            }
-            ${
-              canRollback
-                ? `<button id="btn-rollback-job" type="button" class="btn btn-danger" ${state.rollingBackJobId === selected.id ? 'disabled' : ''}>回滚本次改动</button>`
-                : ''
-            }
+          <span class="card-title-left">任务详情 · <span class="tabular">${esc(selected.id)}</span></span>
+          <div id="monitor-detail-head-badges" class="btn-row">
+            ${buildDetailHeadBadgesHtml(selected)}
           </div>
         </div>
 
+        <div class="detail-scroll" data-scroll-key="detail-scroll">
         ${rollbackConfirmHtml}
 
         <div class="job-meta" style="margin-bottom:8px;">
@@ -1471,55 +2129,68 @@ function renderMonitorView(): string {
           selected.prompt
             ? `<details id="details-prompt" ${state.promptDetailsOpen ? 'open' : ''} style="margin-bottom:8px;">
                 <summary style="font-size:12px;font-weight:600;color:var(--fg-2);cursor:pointer;">${selected.source === 'model' ? 'Antigravity 主模型下达的指令' : '手动下达的指令'}</summary>
-                <div class="result-box" data-scroll-key="box-prompt" style="margin-top:4px;max-height:140px;">${esc(selected.prompt)}</div>
+                ${renderCappedTextBlock(
+                  selected.prompt,
+                  `${selected.id}:prompt`,
+                  'result-box',
+                  'box-prompt',
+                  'margin-top:4px;max-height:140px;',
+                )}
               </details>`
             : ''
         }
 
-        <div style="font-size:12px;font-weight:600;color:var(--fg-2);margin-top:8px;">执行步骤时间线</div>
-        <div class="timeline" data-scroll-key="timeline">${timelineHtml || '<div class="empty-state">等待事件流...</div>'}</div>
+        <div class="timeline-toolbar">
+          <span>执行步骤时间线</span>
+          <div role="group" aria-label="时间线详略">${modeButtons}</div>
+        </div>
+        <div id="monitor-timeline-list" class="timeline" data-scroll-key="timeline">${timelineHtml}</div>
 
-        ${filesHtml}
-
-        ${
-          selected.gitDiffStat
-            ? `<div style="margin-top:10px;"><div style="font-size:12px;font-weight:600;color:var(--fg-2);margin-bottom:4px;">真实 Git Diff 统计</div><div class="doctor-box" data-scroll-key="box-diff-stat">${esc(selected.gitDiffStat)}</div></div>`
-            : ''
-        }
-
-        ${
-          selected.error
-            ? `<div style="margin-top:10px;"><div style="font-size:12px;font-weight:600;color:var(--err-fg);">错误信息</div><div class="result-box" data-scroll-key="box-error">${esc(selected.error)}</div></div>`
-            : ''
-        }
-
-        ${
-          selected.lastMessage
-            ? `<div style="margin-top:10px;"><div style="font-size:12px;font-weight:600;color:var(--fg-2);margin-bottom:4px;">Codex 最终汇报</div><div class="result-box" data-scroll-key="box-last-message">${esc(selected.lastMessage)}</div></div>`
-            : ''
-        }
-
-        ${
-          selected.status !== 'running'
-            ? `
-          <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--bd-2);">
-            <div class="field">
-              <label for="in-resume">直接向该会话下达返工 / 追问指令（codex resume）</label>
-              <textarea id="in-resume" style="min-height:64px;" placeholder="例如：补上边界条件的单元测试，并修复空指针风险...">${esc(state.resumeInput)}</textarea>
-            </div>
-            <div class="btn-row">
-              <button id="btn-resume-job" type="button" class="btn btn-primary" ${state.submitting ? 'disabled' : ''}>继续返工</button>
-              ${
-                state.canSendMessage
-                  ? `<button id="btn-send-main-review" type="button" class="btn">一键交给主模型验收</button>`
-                  : `<span class="brand-sub">（全屏视图无对话上下文，验收按钮在右侧边栏可用）</span>`
-              }
-            </div>
-          </div>
-        `
-            : ''
-        }
+        <div id="monitor-detail-body-dynamic">${dynamicBodyHtml}</div>
+        </div>
       </div>
+  `;
+
+  // 会话右侧边栏：顶部紧凑任务切换条 + 全幅任务详情，最大化展示时间线与返工验收区
+  if (inConvPane) {
+    const jobSelectorHtml =
+      filteredJobs.length > 1
+        ? `<select id="in-pane-job-select" class="pane-job-select" aria-label="切换当前会话任务">
+            ${filteredJobs
+              .map((j) => {
+                const preview = (j.prompt || '(代码审查)').replace(/\s+/g, ' ').slice(0, 36);
+                return `<option value="${esc(j.id)}" ${j.id === selected.id ? 'selected' : ''}>[${esc(j.status)} · ${esc(j.elapsedSec)}s] ${esc(preview)}</option>`;
+              })
+              .join('')}
+          </select>`
+        : `<div class="pane-job-select project-path-hint" title="${esc(shortConvLabel)}">当前会话 · ${filteredJobs.length} 条任务</div>`;
+
+    return `
+      <div class="pane-monitor-wrap">
+        <div class="pane-job-bar">
+          ${jobSelectorHtml}
+          <button id="btn-refresh-jobs" type="button" class="btn">刷新</button>
+          <button id="btn-clear-jobs" type="button" class="btn">${clearBtnLabel}</button>
+        </div>
+        ${detailCardHtml}
+      </div>
+    `;
+  }
+
+  return `
+    <div class="monitor-layout">
+      <div class="card pane-card monitor-pane">
+        <div class="card-title">
+          <span class="card-title-left">${renderIcon('activity')} 任务队列（${filteredJobs.length}${state.selectedProjectKey !== 'ALL' && filteredJobs.length !== state.jobs.length ? `/${state.jobs.length}` : ''}）</span>
+          <div class="btn-row">
+            <button id="btn-refresh-jobs" type="button" class="btn">刷新</button>
+            <button id="btn-clear-jobs" type="button" class="btn">${clearBtnLabel}</button>
+          </div>
+        </div>
+        ${projectFilterHtml}
+        <div id="monitor-job-list" class="job-list" data-scroll-key="job-list">${listHtml}</div>
+      </div>
+      ${detailCardHtml}
     </div>
   `;
 }
@@ -1549,7 +2220,7 @@ function renderJobRulesBadges(meta?: RulesMeta | null): string {
 }
 
 /**
- * 渲染插件独立配置与环境诊断标签页
+ * 渲染插件独立配置与环境诊断标签页（全屏：左右双卡各自独立滚动；会话侧栏：单列固定顶栏滚动）
  */
 function renderSettingsView(): string {
   if (!state.config) {
@@ -1557,73 +2228,153 @@ function renderSettingsView(): string {
   }
   const cfg = state.settingsForm;
 
+  const settingsCardHtml = `
+      <div class="card pane-card">
+        <div class="card-title">
+          <span class="card-title-left">${renderIcon('sliders')} 插件独立默认配置</span>
+          <span class="badge badge-muted">不修改 ~/.codex/config.toml</span>
+        </div>
+
+        <div class="card-scroll" data-scroll-key="settings-form-scroll">
+          <div class="form-section">
+            <div class="section-label">${renderIcon('cpu', 'ico-sm')} 模型与推理</div>
+            <div class="field-grid-2">
+              <div class="field">
+                <label for="cfg-model">默认 GPT 模型</label>
+                <input id="cfg-model" type="text" list="codex-models-list" value="${esc(cfg.defaultModel)}" placeholder="${esc(state.codexProfile?.defaultModel || '例如 gpt-5.3-codex')}" />
+                <div class="field-hint" title="留空继承本机：${esc(state.codexProfile?.defaultModel || '未配置')}">留空继承本机：${esc(state.codexProfile?.defaultModel || '未配置')}</div>
+              </div>
+              <div class="field">
+                <label for="cfg-effort">默认思考强度</label>
+                <select id="cfg-effort">
+                  ${renderReasoningEffortOptions(
+                    cfg.defaultReasoningEffort,
+                    `继承本机 (${state.codexProfile?.reasoningEffort || '默认'})`,
+                  )}
+                </select>
+                <div class="field-hint">留空继承本机：${esc(state.codexProfile?.reasoningEffort || '默认')}</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <div class="section-label">${renderIcon('shield', 'ico-sm')} 执行沙箱与超时策略</div>
+            <div class="field-grid-3">
+              <div class="field">
+                <label for="cfg-sandbox">默认沙箱级别</label>
+                <select id="cfg-sandbox">
+                  <option value="workspace-write" ${cfg.defaultSandbox === 'workspace-write' ? 'selected' : ''}>workspace-write</option>
+                  <option value="read-only" ${cfg.defaultSandbox === 'read-only' ? 'selected' : ''}>read-only</option>
+                </select>
+                <div class="field-hint">控制是否允许修改工作区文件</div>
+              </div>
+              <div class="field">
+                <label for="cfg-timeout">默认超时秒数</label>
+                <input id="cfg-timeout" type="number" min="30" max="1800" value="${esc(cfg.defaultTimeoutSec)}" />
+                <div class="field-hint">允许范围 30–1800 秒</div>
+              </div>
+              <div class="field">
+                <label for="cfg-sync-wait">同步等待秒数</label>
+                <input id="cfg-sync-wait" type="number" min="0" max="150" step="any" value="${esc(cfg.defaultSyncWaitSec)}" />
+                <div class="field-hint">可设为 0–150 秒。到时任务转入后台，设为 0 则立即返回。</div>
+              </div>
+              <div class="field">
+                <label for="cfg-idle-timeout">静默卡死检测秒数</label>
+                <input id="cfg-idle-timeout" type="number" min="0" max="1800" value="${esc(cfg.defaultIdleTimeoutSec)}" />
+                <div class="field-hint">0 为关闭，建议 60–180 秒</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <div class="section-label">运行模式与提醒</div>
+            <div class="toggle-grid">
+              <label class="toggle-tile"><input id="cfg-hooks" type="checkbox" ${cfg.enableHooks ? 'checked' : ''} /><span>启用 Hook 任务提醒</span></label>
+              <label class="toggle-tile"><input id="cfg-slim" type="checkbox" ${cfg.slimRuntime ? 'checked' : ''} /><span>精简模式（停用桌面 MCP、插件和记忆）</span></label>
+              <label class="toggle-tile"><input id="cfg-ephemeral" type="checkbox" ${cfg.ephemeral ? 'checked' : ''} /><span>临时会话（不保存历史，无法续聊）</span></label>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <div class="section-label">${renderIcon('folder', 'ico-sm')} 工作区与规则透传</div>
+            <div class="field">
+              <label for="cfg-cwd">默认工作目录（可选）</label>
+              <input id="cfg-cwd" type="text" value="${esc(cfg.defaultCwd)}" placeholder="例如 D:\\projects\\workspace" />
+              <div class="field-hint">用于发单面板快捷填充默认路径</div>
+            </div>
+
+            <div class="toggle-grid">
+              <label class="toggle-tile"><input id="cfg-worktree" type="checkbox" ${cfg.defaultWorktree ? 'checked' : ''} /><span>默认开启 Git Worktree 隔离</span></label>
+              <label class="toggle-tile"><input id="cfg-skip-git" type="checkbox" ${cfg.skipGitRepoCheck ? 'checked' : ''} /><span>默认允许非 Git 目录运行</span></label>
+              <label class="toggle-tile"><input id="cfg-auto-rules" type="checkbox" ${cfg.autoInjectRules ? 'checked' : ''} /><span>默认自动透传 Antigravity 约束规则</span></label>
+              <label class="toggle-tile"><input id="cfg-auto-cancel-stall" type="checkbox" ${cfg.autoCancelOnStall ? 'checked' : ''} /><span>静默超时时自动终止进程</span></label>
+            </div>
+
+            <div class="field">
+              <label for="cfg-excluded-rules">排除透传的规则名单（可选）</label>
+              <input id="cfg-excluded-rules" type="text" value="${esc(cfg.excludedRulesText)}" placeholder="例如 grill-me-rule, ui-chat-style" />
+              <div class="field-hint">逗号分隔规则名，或在规则 frontmatter 中写 codex: false</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card-footer">
+          <div>
+            ${
+              state.settingsDirty
+                ? `<span class="dirty-indicator"><span class="dirty-dot" aria-hidden="true"></span>存在未保存的修改</span>`
+                : `<span class="brand-sub">所有配置保存在插件独立数据目录</span>`
+            }
+          </div>
+          <button id="btn-save-config" type="button" class="btn btn-primary" ${state.savingConfig ? 'disabled' : ''}>
+            ${state.savingConfig ? '保存中...' : '保存插件配置'}
+          </button>
+        </div>
+      </div>
+  `;
+
+  const doctorCardHtml = `
+      <div class="card pane-card doctor-card">
+        <div class="card-title">
+          <span class="card-title-left">${renderIcon('stethoscope')} 本机 codex-cli 只读诊断</span>
+          <button id="btn-run-doctor" type="button" class="btn" ${state.doctorLoading ? 'disabled' : ''}>
+            ${renderIcon('refresh', state.doctorLoading ? 'ico-sm ico-spin' : 'ico-sm')}
+            ${state.doctorLoading ? '诊断中...' : '运行 codex doctor'}
+          </button>
+        </div>
+        <div class="card-scroll" data-scroll-key="doctor-scroll">
+        ${
+          state.doctor
+            ? `
+          <div class="job-meta" style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex-shrink:0;">
+            <span class="badge ${state.doctor.installed ? 'badge-completed' : 'badge-failed'}">${state.doctor.installed ? '已安装' : '未检测到'}</span>
+            <span class="badge badge-muted">版本 ${esc(state.doctor.version || '-')}</span>
+            <span class="badge ${state.doctor.healthy ? 'badge-completed' : 'badge-warn'}">${state.doctor.healthy ? '状态正常' : '需要排查'}</span>
+          </div>
+          <div class="doctor-box" data-scroll-key="doctor-box-scroll">${esc(state.doctor.doctorOutput)}</div>
+        `
+            : `<div class="doctor-empty">
+                ${renderIcon('stethoscope')}
+                <div>点击右上角按钮检查本机 <code>codex-cli</code> 版本、登录状态与运行健康度。</div>
+              </div>`
+        }
+        </div>
+      </div>
+  `;
+
+  if (isConversationPane()) {
+    return `
+      <div class="pane-settings-scroll" data-scroll-key="pane-settings-scroll">
+        ${settingsCardHtml}
+        ${doctorCardHtml}
+      </div>
+    `;
+  }
+
   return `
-    <div class="card" style="margin-bottom:12px;">
-      <div class="card-title">
-        <span>插件独立默认配置</span>
-        <span class="badge badge-muted">不修改 ~/.codex/config.toml</span>
-      </div>
-
-      <div class="field-row">
-        <div class="field">
-          <label for="cfg-model">默认 GPT 模型（留空继承本机：${esc(state.codexProfile?.defaultModel || '未配置')}）</label>
-          <input id="cfg-model" type="text" list="codex-models-list" value="${esc(cfg.defaultModel)}" placeholder="${esc(state.codexProfile?.defaultModel || '例如 gpt-5.3-codex')}" />
-        </div>
-        <div class="field">
-          <label for="cfg-sandbox">默认沙箱级别</label>
-          <select id="cfg-sandbox">
-            <option value="workspace-write" ${cfg.defaultSandbox === 'workspace-write' ? 'selected' : ''}>workspace-write</option>
-            <option value="read-only" ${cfg.defaultSandbox === 'read-only' ? 'selected' : ''}>read-only</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="cfg-timeout">默认超时秒数（30-1800）</label>
-          <input id="cfg-timeout" type="number" min="30" max="1800" value="${esc(cfg.defaultTimeoutSec)}" />
-        </div>
-      </div>
-
-      <div class="field">
-        <label for="cfg-cwd">默认工作目录（可选，用于面板快捷填充）</label>
-        <input id="cfg-cwd" type="text" value="${esc(cfg.defaultCwd)}" placeholder="例如 D:\\projects\\workspace" />
-      </div>
-
-      <div class="checkbox-row">
-        <label class="checkbox-label"><input id="cfg-worktree" type="checkbox" ${cfg.defaultWorktree ? 'checked' : ''} /> 默认开启 Git Worktree 隔离</label>
-        <label class="checkbox-label"><input id="cfg-skip-git" type="checkbox" ${cfg.skipGitRepoCheck ? 'checked' : ''} /> 默认允许非 Git 目录运行</label>
-        <label class="checkbox-label"><input id="cfg-auto-rules" type="checkbox" ${cfg.autoInjectRules ? 'checked' : ''} /> 默认自动透传 Antigravity 约束规则</label>
-      </div>
-
-      <div class="field">
-        <label for="cfg-excluded-rules">排除透传的规则名单（可选，逗号分隔规则名；或在规则 frontmatter 中写 codex: false）</label>
-        <input id="cfg-excluded-rules" type="text" value="${esc(cfg.excludedRulesText)}" placeholder="例如 grill-me-rule, ui-chat-style" />
-      </div>
-
-      <div class="btn-row">
-        <button id="btn-save-config" type="button" class="btn btn-primary" ${state.savingConfig ? 'disabled' : ''}>
-          ${state.savingConfig ? '保存中...' : '保存插件配置'}
-        </button>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-title">
-        <span>本机 codex-cli 只读诊断</span>
-        <button id="btn-run-doctor" type="button" class="btn" ${state.doctorLoading ? 'disabled' : ''}>
-          ${state.doctorLoading ? '诊断中...' : '运行 codex doctor'}
-        </button>
-      </div>
-      ${
-        state.doctor
-          ? `
-        <div class="job-meta" style="margin-bottom:8px;">
-          安装状态：<strong>${state.doctor.installed ? '已安装' : '未检测到'}</strong> ·
-          版本：${esc(state.doctor.version || '-')} ·
-          健康：<strong>${state.doctor.healthy ? '正常' : '需排查'}</strong>
-        </div>
-        <div class="doctor-box">${esc(state.doctor.doctorOutput)}</div>
-      `
-          : `<div class="brand-sub">点击右上角按钮检查本机 codex-cli 版本、登录状态与运行健康度。</div>`
-      }
+    <div class="settings-layout">
+      ${settingsCardHtml}
+      ${doctorCardHtml}
     </div>
   `;
 }
@@ -1654,13 +2405,21 @@ function formatResetHint(win: RateWindow | null): string {
  * 渲染单个用量窗口进度卡片（5 小时或 7 天周用量）
  * @param title 卡片标题
  * @param win 窗口数据
+ * @param iconName 卡片标题图标名称
  * @returns HTML 字符串
  */
-function renderUsageStatCard(title: string, win: RateWindow | null): string {
+function renderUsageStatCard(
+  title: string,
+  win: RateWindow | null,
+  iconName: 'clock' | 'calendar',
+): string {
   if (!win) {
     return `
       <div class="stat-card">
-        <div class="stat-head"><span>${esc(title)}</span><span class="badge badge-muted">无数据</span></div>
+        <div class="stat-head">
+          <span class="stat-head-label">${renderIcon(iconName, 'ico-sm')} ${esc(title)}</span>
+          <span class="badge badge-muted">无数据</span>
+        </div>
         <div class="stat-value">--</div>
         <div class="stat-sub">完成一次 Codex 调用后自动更新</div>
       </div>
@@ -1690,7 +2449,7 @@ function renderUsageStatCard(title: string, win: RateWindow | null): string {
   return `
     <div class="stat-card">
       <div class="stat-head">
-        <span>${esc(title)}</span>
+        <span class="stat-head-label">${renderIcon(iconName, 'ico-sm')} ${esc(title)}</span>
         <span class="badge ${badgeClass}">${win.isExpired ? '已重置' : `已用 ${esc(win.usedPercent)}%`}</span>
       </div>
       <div class="usage-bar-track">
@@ -1702,15 +2461,19 @@ function renderUsageStatCard(title: string, win: RateWindow | null): string {
 }
 
 /**
- * 渲染顶部 Codex 状态概览条（登录用户、默认模型、5h 用量、周用量）
+ * 渲染顶部 Codex 状态概览条（宽屏 4 列；窄屏/右侧边栏默认折叠为单行摘要条，点击可展开）
  */
 function renderStatusStrip(): string {
   const profile = state.codexProfile;
   const pluginModel = state.config?.defaultModel || '';
   const cliModel = profile?.defaultModel || '';
   const effectiveModel = pluginModel || cliModel || '未配置';
-  const modelOrigin = pluginModel ? '插件覆盖' : cliModel ? 'config.toml' : '默认';
-  const effort = profile?.reasoningEffort ? ` · 推理 ${profile.reasoningEffort}` : '';
+  const pluginEffort = normalizeReasoningEffort(state.config?.defaultReasoningEffort);
+  const effectiveEffort = pluginEffort || profile?.reasoningEffort || '';
+  const modelOrigin = pluginModel || pluginEffort ? '插件覆盖' : cliModel ? 'config.toml' : '默认';
+  const effort = effectiveEffort
+    ? ` · 思考 ${effectiveEffort}${pluginEffort ? '（插件）' : ''}`
+    : '';
 
   const account = profile?.account;
   const userLabel = account?.loggedIn
@@ -1721,29 +2484,45 @@ function renderStatusStrip(): string {
     ? `方式：${account.authMode || 'chatgpt'}${account.subscriptionUntil ? ` · 至 ${account.subscriptionUntil.slice(0, 10)}` : ''}`
     : '请在终端运行 codex login';
 
+  const primaryWin = profile?.usage?.primary || null;
+  const secondaryWin = profile?.usage?.secondary || null;
+  const primaryText = primaryWin ? (primaryWin.isExpired ? '已重置' : `${primaryWin.usedPercent}%`) : '--';
+  const secondaryText = secondaryWin ? (secondaryWin.isExpired ? '已重置' : `${secondaryWin.usedPercent}%`) : '--';
+
   return `
-    <section class="status-strip">
-      <div class="stat-card">
-        <div class="stat-head">
-          <span>Codex 账号</span>
-          <span class="badge ${account?.loggedIn ? 'badge-completed' : 'badge-failed'}">${esc(planBadge)}</span>
-        </div>
-        <div class="stat-value" title="${esc(userLabel)}">${esc(userLabel)}</div>
-        <div class="stat-sub" title="${esc(accountSub)}">${esc(accountSub)}</div>
-      </div>
+    <div class="status-strip-wrap ${state.statusStripExpanded ? 'expanded' : ''}">
+      <button id="btn-toggle-status-strip" type="button" class="status-compact-bar" aria-expanded="${state.statusStripExpanded ? 'true' : 'false'}">
+        <span class="status-compact-metrics">
+          <span class="status-compact-item">${renderIcon('cpu', 'ico-sm')} <strong>${esc(effectiveModel)}</strong></span>
+          <span class="status-compact-item">5h <strong>${esc(primaryText)}</strong></span>
+          <span class="status-compact-item">7d <strong>${esc(secondaryText)}</strong></span>
+        </span>
+        <span class="status-compact-item">${state.statusStripExpanded ? '收起' : '详情'} ${renderIcon(state.statusStripExpanded ? 'chevronUp' : 'chevronDown', 'ico-sm')}</span>
+      </button>
 
-      <div class="stat-card">
-        <div class="stat-head">
-          <span>默认模型</span>
-          <span class="badge badge-muted">${esc(modelOrigin)}</span>
+      <section class="status-strip">
+        <div class="stat-card">
+          <div class="stat-head">
+            <span class="stat-head-label">${renderIcon('user', 'ico-sm')} Codex 账号</span>
+            <span class="badge ${account?.loggedIn ? 'badge-completed' : 'badge-failed'}">${esc(planBadge)}</span>
+          </div>
+          <div class="stat-value" title="${esc(userLabel)}">${esc(userLabel)}</div>
+          <div class="stat-sub" title="${esc(accountSub)}">${esc(accountSub)}</div>
         </div>
-        <div class="stat-value" title="${esc(effectiveModel)}">${esc(effectiveModel)}</div>
-        <div class="stat-sub">本机配置：${esc(cliModel || '未设置')}${esc(effort)}</div>
-      </div>
 
-      ${renderUsageStatCard('5 小时用量', profile?.usage?.primary || null)}
-      ${renderUsageStatCard('7 天周用量', profile?.usage?.secondary || null)}
-    </section>
+        <div class="stat-card">
+          <div class="stat-head">
+            <span class="stat-head-label">${renderIcon('cpu', 'ico-sm')} 默认模型</span>
+            <span class="badge badge-muted">${esc(modelOrigin)}</span>
+          </div>
+          <div class="stat-value" title="${esc(effectiveModel)}">${esc(effectiveModel)}</div>
+          <div class="stat-sub">本机配置：${esc(cliModel || '未设置')}${esc(effort)}</div>
+        </div>
+
+        ${renderUsageStatCard('5 小时用量', primaryWin, 'clock')}
+        ${renderUsageStatCard('7 天周用量', secondaryWin, 'calendar')}
+      </section>
+    </div>
   `;
 }
 
@@ -1787,36 +2566,39 @@ function render(): void {
     .map((m) => `<option value="${esc(m)}"></option>`)
     .join('');
 
+  const surfaceMode = isConversationPane() ? 'pane' : 'global';
+
   root.innerHTML = `
-    <div class="app-shell">
+    <div class="app-shell ${state.activeTab === 'monitor' ? 'is-monitor' : ''}" data-surface="${surfaceMode}">
       <header class="topbar">
         <div class="brand">
-          <span class="brand-dot"></span>
+          <span class="brand-mark">${renderIcon('terminal')}</span>
           <div>
             <div class="brand-title">Codex 指挥台</div>
             <div class="brand-sub">Antigravity × 本地 codex-cli 协同工作台</div>
           </div>
         </div>
-        <div class="btn-row">
+        <div class="topbar-actions">
           <button id="btn-refresh-usage" type="button" class="icon-btn" ${state.usageRefreshing ? 'disabled' : ''} title="向云端实时拉取最新 5h 与 7 天周用量（多人共用账号推荐）">
-            ${state.usageRefreshing ? '同步用量中...' : '刷新用量'}
+            ${renderIcon('refresh', state.usageRefreshing ? 'ico-sm ico-spin' : 'ico-sm')}
+            <span>${state.usageRefreshing ? '同步中...' : '刷新用量'}</span>
           </button>
-          <nav class="nav-tabs">
-            <button type="button" class="nav-tab ${state.activeTab === 'dispatch' ? 'active' : ''}" data-tab="dispatch">指挥发单</button>
+          <nav class="nav-tabs" aria-label="指挥台视图切换">
+            <button type="button" class="nav-tab ${state.activeTab === 'dispatch' ? 'active' : ''}" data-tab="dispatch">${renderIcon('send', 'ico-sm')} 指挥发单</button>
             <button type="button" class="nav-tab ${state.activeTab === 'monitor' ? 'active' : ''}" data-tab="monitor">
-              任务监工 ${runningCount > 0 ? `<span class="pill-count">${runningCount}</span>` : ''}
+              ${renderIcon('activity', 'ico-sm')} 任务监工 <span id="nav-running-count" class="pill-count" style="${runningCount > 0 ? '' : 'display:none;'}">${runningCount}</span>
             </button>
-            <button type="button" class="nav-tab ${state.activeTab === 'settings' ? 'active' : ''}" data-tab="settings">配置与诊断</button>
+            <button type="button" class="nav-tab ${state.activeTab === 'settings' ? 'active' : ''}" data-tab="settings">${renderIcon('sliders', 'ico-sm')} 配置与诊断</button>
           </nav>
         </div>
       </header>
       ${renderStatusStrip()}
       <main>${contentHtml}</main>
       <datalist id="codex-models-list">${modelsDatalist}</datalist>
-      ${state.toast ? `<div class="toast">${esc(state.toast)}</div>` : ''}
     </div>
   `;
 
+  syncToastDom();
   bindEvents();
 
   // 渲染后恢复滚动条位置：同一任务仅数据更新时恢复全部容器，切换任务时仅保留队列列表滚动位置
@@ -1846,6 +2628,74 @@ function bindEvents(): void {
     refreshUsageBtn.onclick = () => void refreshLiveUsage(false);
   }
 
+  const toggleStatusStripBtn = document.getElementById('btn-toggle-status-strip');
+  if (toggleStatusStripBtn) {
+    toggleStatusStripBtn.onclick = () => {
+      state.statusStripExpanded = !state.statusStripExpanded;
+      render();
+    };
+  }
+
+  const togglePaneAdvancedBtn = document.getElementById('btn-toggle-pane-advanced');
+  if (togglePaneAdvancedBtn) {
+    togglePaneAdvancedBtn.onclick = () => {
+      state.paneAdvancedOpen = !state.paneAdvancedOpen;
+      render();
+    };
+  }
+
+  const paneJobSelect = document.getElementById('in-pane-job-select') as HTMLSelectElement | null;
+  if (paneJobSelect) {
+    paneJobSelect.onchange = () => {
+      const pickedId = paneJobSelect.value || '';
+      state.selectedJobId = pickedId;
+      const latestRunning = getFilteredJobs().find((j) => j.status === 'running');
+      state.userLockedSelection = Boolean(pickedId && (!latestRunning || latestRunning.id !== pickedId));
+      state.confirmRollbackJobId = '';
+      state.rollbackConflicts = [];
+      const pickedJob = state.jobs.find((j) => j.id === pickedId);
+      render();
+      // 若切到轻量摘要任务，立刻以轻量模式补拉该任务的完整详情（不重拉技能与档案）
+      if (pickedJob?.isSummary) {
+        void refreshDashboardState(true, { detailOnly: true });
+      }
+    };
+  }
+
+  // 在详情区委托点击时间线详略、单条展开与大文本展开，尽量走局部更新避免整页重建。
+  const monitor = document.querySelector<HTMLElement>('.monitor-pane .detail-scroll');
+  if (monitor) monitor.onclick = (event) => {
+    const button = (event.target as Element).closest<HTMLButtonElement>(
+      '[data-verbosity], [data-event-key], [data-expand-text]',
+    );
+    if (!button) return;
+    const { verbosity, eventKey, expandText } = button.dataset;
+    if (verbosity) {
+      state.timelineVerbosity = verbosity as TimelineVerbosity;
+      // 同步按钮按下态，避免整页重绘
+      monitor.querySelectorAll<HTMLButtonElement>('[data-verbosity]').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.verbosity === verbosity));
+      });
+      if (!patchMonitorInPlace()) render();
+      return;
+    }
+    if (eventKey) {
+      const keys = state.expandedTimelineKeys;
+      if (!keys.delete(eventKey)) keys.add(eventKey);
+      if (!patchMonitorInPlace()) render();
+      return;
+    }
+    if (expandText) {
+      if (!state.expandedTextBlocks.delete(expandText)) {
+        state.expandedTextBlocks.add(expandText);
+      }
+      // 指令折叠块在动态体外部，展开/收起 prompt 时回退 render()，其余走局部更新
+      if (expandText.endsWith(':prompt') || !patchMonitorInPlace()) {
+        render();
+      }
+    }
+  };
+
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
     btn.onclick = () => {
       state.activeTab = (btn.dataset.tab as TabKey) || 'dispatch';
@@ -1873,7 +2723,7 @@ function bindEvents(): void {
   bindInput('in-prompt', (v) => (state.dispatchForm.prompt = v));
   bindInput('in-model', (v) => (state.dispatchForm.model = v));
   bindInput('in-effort', (v) => {
-    state.dispatchForm.reasoningEffort = (v as '' | 'low' | 'medium' | 'high') || '';
+    state.dispatchForm.reasoningEffort = normalizeReasoningEffort(v);
   });
   bindInput('in-sandbox', (v) => {
     state.dispatchForm.sandbox = v === 'read-only' ? 'read-only' : 'workspace-write';
@@ -2017,14 +2867,7 @@ function bindEvents(): void {
     };
   }
 
-  document.querySelectorAll<HTMLButtonElement>('[data-job-id]').forEach((btn) => {
-    btn.onclick = () => {
-      state.selectedJobId = btn.dataset.jobId || '';
-      state.confirmRollbackJobId = '';
-      state.rollbackConflicts = [];
-      render();
-    };
-  });
+  bindJobListClickEvents();
 
   const refreshBtn = document.getElementById('btn-refresh-jobs');
   if (refreshBtn) refreshBtn.onclick = () => void refreshDashboardState(true);
@@ -2035,15 +2878,10 @@ function bindEvents(): void {
   const filteredJobs = getFilteredJobs();
   const selectedJob = filteredJobs.find((j) => j.id === state.selectedJobId) || filteredJobs[0];
   if (selectedJob) {
-    const cancelBtn = document.getElementById('btn-cancel-job');
-    if (cancelBtn) cancelBtn.onclick = () => void cancelRunningJob(selectedJob.id);
-
-    const rollbackBtn = document.getElementById('btn-rollback-job');
-    if (rollbackBtn) {
-      rollbackBtn.onclick = () => {
-        state.confirmRollbackJobId = selectedJob.id;
-        state.rollbackConflicts = [];
-        render();
+    const promptDetailsEl = document.getElementById('details-prompt') as HTMLDetailsElement | null;
+    if (promptDetailsEl) {
+      promptDetailsEl.ontoggle = () => {
+        state.promptDetailsOpen = promptDetailsEl.open;
       };
     }
 
@@ -2064,27 +2902,29 @@ function bindEvents(): void {
       };
     }
 
-    const promptDetailsEl = document.getElementById('details-prompt') as HTMLDetailsElement | null;
-    if (promptDetailsEl) {
-      promptDetailsEl.ontoggle = () => {
-        state.promptDetailsOpen = promptDetailsEl.open;
-      };
-    }
-
-    bindInput('in-resume', (v) => (state.resumeInput = v));
-    const resumeBtn = document.getElementById('btn-resume-job');
-    if (resumeBtn) resumeBtn.onclick = () => void submitResumeTask(selectedJob);
-
-    const sendReviewBtn = document.getElementById('btn-send-main-review');
-    if (sendReviewBtn) sendReviewBtn.onclick = () => void sendToMainAgentForReview(selectedJob);
-
-    document.querySelectorAll<HTMLButtonElement>('[data-open-file]').forEach((btn) => {
-      btn.onclick = () => void openChangedFile(btn.dataset.openFile || '', selectedJob.cwd);
-    });
+    bindMonitorDetailActions(selectedJob);
   }
 
+  // 空值回到默认等待时间，零秒表示立即返回，不能按空值处理。
+  bindInput('cfg-sync-wait', (value) => {
+    const seconds = value.trim() ? Number(value) : 90;
+    state.settingsForm.defaultSyncWaitSec = Number.isFinite(seconds)
+      ? Math.min(150, Math.max(0, seconds)) : 90;
+    state.settingsDirty = true;
+  });
+  // 统一标记未保存的开关，避免轮询覆盖编辑中的表单。
+  for (const [id, field] of [['cfg-hooks', 'enableHooks'], ['cfg-slim', 'slimRuntime'], ['cfg-ephemeral', 'ephemeral']] as const) {
+    bindCheckbox(id, (checked) => {
+      state.settingsForm[field] = checked;
+      state.settingsDirty = true;
+    });
+  }
   bindInput('cfg-model', (v) => {
     state.settingsForm.defaultModel = v;
+    state.settingsDirty = true;
+  });
+  bindInput('cfg-effort', (v) => {
+    state.settingsForm.defaultReasoningEffort = normalizeReasoningEffort(v);
     state.settingsDirty = true;
   });
   bindInput('cfg-sandbox', (v) => {
@@ -2093,6 +2933,18 @@ function bindEvents(): void {
   });
   bindInput('cfg-timeout', (v) => {
     state.settingsForm.defaultTimeoutSec = Number(v) || 300;
+    state.settingsDirty = true;
+  });
+  bindInput('cfg-idle-timeout', (v) => {
+    const trimmed = v.trim();
+    if (!trimmed) {
+      // 清空输入框时暂回落默认 90，避免 Number('') === 0 意外关闭静默检测
+      state.settingsForm.defaultIdleTimeoutSec = 90;
+      state.settingsDirty = true;
+      return;
+    }
+    const parsed = Number(trimmed);
+    state.settingsForm.defaultIdleTimeoutSec = Number.isFinite(parsed) && parsed >= 0 ? parsed : 90;
     state.settingsDirty = true;
   });
   bindInput('cfg-cwd', (v) => {
@@ -2111,6 +2963,10 @@ function bindEvents(): void {
     state.settingsForm.autoInjectRules = c;
     state.settingsDirty = true;
   });
+  bindCheckbox('cfg-auto-cancel-stall', (c) => {
+    state.settingsForm.autoCancelOnStall = c;
+    state.settingsDirty = true;
+  });
   bindInput('cfg-excluded-rules', (v) => {
     state.settingsForm.excludedRulesText = v;
     state.settingsDirty = true;
@@ -2124,17 +2980,84 @@ function bindEvents(): void {
 }
 
 /**
- * 同步宿主主题与 CSS 变量
+ * 绑定左侧任务队列列表项的点击切换事件（支持全量渲染与局部更新后复用）
+ */
+function bindJobListClickEvents(): void {
+  document.querySelectorAll<HTMLButtonElement>('[data-job-id]').forEach((btn) => {
+    btn.onclick = () => {
+      const clickedId = btn.dataset.jobId || '';
+      state.selectedJobId = clickedId;
+      // 只要用户主动点击了非最新运行中任务，就记录手动锁定状态避免常规轮询打断查看
+      const latestRunning = getFilteredJobs().find((j) => j.status === 'running');
+      state.userLockedSelection = Boolean(clickedId && (!latestRunning || latestRunning.id !== clickedId));
+      state.confirmRollbackJobId = '';
+      state.rollbackConflicts = [];
+      const clickedJob = state.jobs.find((j) => j.id === clickedId);
+      render();
+      // 若切到摘要态历史任务，立刻以轻量模式补拉该任务的完整详情（不重拉技能与档案）
+      if (clickedJob?.isSummary) {
+        void refreshDashboardState(true, { detailOnly: true });
+      }
+    };
+  });
+}
+
+/**
+ * 绑定任务详情局部动态区域内的交互按钮（终止、回滚、返工、主模型验收、打开改动文件）
+ * @param selectedJob 当前选中的任务
+ */
+function bindMonitorDetailActions(selectedJob: JobItem): void {
+  const cancelBtn = document.getElementById('btn-cancel-job');
+  if (cancelBtn) cancelBtn.onclick = () => void cancelRunningJob(selectedJob.id);
+
+  const rollbackBtn = document.getElementById('btn-rollback-job');
+  if (rollbackBtn) {
+    rollbackBtn.onclick = () => {
+      state.confirmRollbackJobId = selectedJob.id;
+      state.rollbackConflicts = [];
+      render();
+    };
+  }
+
+  const resumeEl = document.getElementById('in-resume') as HTMLTextAreaElement | null;
+  if (resumeEl) {
+    resumeEl.oninput = () => (state.resumeInput = resumeEl.value);
+    resumeEl.onchange = () => (state.resumeInput = resumeEl.value);
+  }
+
+  const resumeBtn = document.getElementById('btn-resume-job');
+  if (resumeBtn) resumeBtn.onclick = () => void submitResumeTask(selectedJob);
+
+  const sendReviewBtn = document.getElementById('btn-send-main-review');
+  if (sendReviewBtn) sendReviewBtn.onclick = () => void sendToMainAgentForReview(selectedJob);
+
+  document.querySelectorAll<HTMLButtonElement>('[data-open-file]').forEach((btn) => {
+    btn.onclick = () => void openChangedFile(btn.dataset.openFile || '', selectedJob.cwd);
+  });
+}
+
+/**
+ * 同步宿主主题与 CSS 变量（未提供显式主题时按系统偏好兜底，避免首屏闪烁）
  */
 function syncHostTheme(ctx: ReturnType<App['getHostContext']>): void {
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx?.theme) {
+    applyDocumentTheme(ctx.theme);
+  } else if (!document.documentElement.dataset.theme) {
+    const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    applyDocumentTheme(prefersDark ? 'dark' : 'light');
+  }
+  if (ctx?.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
 }
 
 /**
  * 初始化 MCP App 连接、生命周期回调与后台轮询器
  */
 async function bootstrap(): Promise<void> {
+  let receivedInitialToolResult = false;
+  let pendingExplicitJobId = '';
+
   // 在 connect 之前注册所有处理器，确保不错过初始工具结果与主题推送
   app.ontoolresult = (result) => {
     const sc = (
@@ -2142,6 +3065,7 @@ async function bootstrap(): Promise<void> {
         structuredContent?: {
           focusTab?: TabKey;
           selectedJobId?: string;
+          explicitJobSelection?: boolean;
           activeProjectCwd?: string;
           activeConversationId?: string;
           activeConversationTitle?: string;
@@ -2152,17 +3076,39 @@ async function bootstrap(): Promise<void> {
         };
       }
     ).structuredContent;
-    if (sc?.codexProfile) state.codexProfile = sc.codexProfile;
-    if (Array.isArray(sc?.availableSkills)) state.availableSkills = sc.availableSkills;
+    if (sc?.codexProfile) {
+      state.codexProfile = sc.codexProfile;
+      state.lastProfileFetchAt = Date.now();
+    }
+    if (Array.isArray(sc?.availableSkills)) {
+      state.availableSkills = sc.availableSkills;
+      state.skillsLoaded = true;
+    }
     if (sc?.activeProjectCwd) {
       syncDefaultProjectFilter(sc.activeProjectCwd);
     }
+    if (Array.isArray(sc?.jobs)) {
+      state.jobs = sc.jobs;
+      for (const item of state.jobs) {
+        state.knownConversationJobIds.add(item.id);
+      }
+      state.hasInitializedJobSet = true;
+    }
+    const explicitJob = sc?.explicitJobSelection === true && Boolean(sc?.selectedJobId);
+    const matchedExplicitJob = explicitJob
+      ? state.jobs.find((j) => j.id === sc.selectedJobId)
+      : null;
     if (sc?.activeConversationId) {
       bindConversationScope(sc.activeConversationId, sc.activeConversationTitle || '');
-    } else if (sc?.selectedJobId && isConversationPane()) {
-      // 主模型仅传 jobId 而漏传 conversation_id 时，将该任务绑定到当前侧边栏，避免泄露其他对话记录
-      addBoundJobId(sc.selectedJobId);
-      state.scopeMode = 'conversation';
+      pendingExplicitJobId = '';
+    } else if (explicitJob && !matchedExplicitJob?.conversationId) {
+      // 仅当调用方显式指定 jobId 且该任务本身无归属对话时，才绑定到当前侧边栏
+      if (isConversationPane()) {
+        addBoundJobId(sc.selectedJobId!);
+        state.scopeMode = 'conversation';
+      } else {
+        pendingExplicitJobId = sc.selectedJobId!;
+      }
     }
     if (sc?.config) {
       state.config = sc.config;
@@ -2170,10 +3116,11 @@ async function bootstrap(): Promise<void> {
       if (!state.dispatchForm.cwd) {
         state.dispatchForm.cwd = state.activeProjectCwd || sc.config.defaultCwd || '';
       }
+      receivedInitialToolResult = true;
     }
-    if (Array.isArray(sc?.jobs)) state.jobs = sc.jobs;
-    if (sc?.selectedJobId) {
+    if (sc?.selectedJobId && (sc?.activeConversationId || explicitJob || !isConversationPane())) {
       state.selectedJobId = sc.selectedJobId;
+      state.userLockedSelection = false;
       state.confirmRollbackJobId = '';
       state.rollbackConflicts = [];
     }
@@ -2187,6 +3134,8 @@ async function bootstrap(): Promise<void> {
     syncHostTheme(ctx);
   };
 
+  // 首次渲染前先按系统色板兜底，连接宿主后会立即由 hostContext 精准覆盖
+  syncHostTheme(undefined);
   render();
 
   await app.connect();
@@ -2196,9 +3145,13 @@ async function bootstrap(): Promise<void> {
   if (state.canSendMessage) {
     // 对话右侧边栏默认即刻锁定当前对话隔离，空参数打开时绝不暴露其他对话历史
     state.scopeMode = 'conversation';
-    // 若 connect 之前 ontoolresult 已带入无 conversationId 的 selectedJobId，此处补绑避免时序漏绑
-    if (!state.activeConversationId && state.selectedJobId) {
-      addBoundJobId(state.selectedJobId);
+    // 若 connect 之前 ontoolresult 显式带入无 conversationId 的任务，此处补绑避免时序漏绑
+    if (!state.activeConversationId && pendingExplicitJobId) {
+      const target = state.jobs.find((j) => j.id === pendingExplicitJobId);
+      if (!target?.conversationId) {
+        addBoundJobId(pendingExplicitJobId);
+      }
+      pendingExplicitJobId = '';
     }
     if (!state.activeConversationId) {
       ensurePaneConversationId();
@@ -2209,30 +3162,55 @@ async function bootstrap(): Promise<void> {
     state.selectedProjectKey = 'ALL';
   }
 
-  await refreshDashboardState();
-  // 首屏加载完成后后台静默向云端同步一次实时用量，不阻塞界面渲染
-  void refreshLiveUsage(true);
+  // 等待宿主异步推送 ontoolresult（最多 120ms），避免 connect 刚结束就用临时 pane_xxx 抢跑一次空查询
+  if (!receivedInitialToolResult) {
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 120));
+  }
 
-  // 动态轮询：有运行中任务时每 2 秒刷新时间线，空闲时每 6 秒检测是否有主模型新派发的任务
-  let idleTick = 0;
-  window.setInterval(() => {
-    // 用户正在输入表单控件时跳过后台轮询，防止重建 DOM 抢焦点
-    const activeTag = document.activeElement?.tagName || '';
-    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag)) {
-      return;
-    }
-    const hasRunning = state.jobs.some((j) => j.status === 'running');
-    if (hasRunning) {
-      idleTick = 0;
-      void refreshDashboardState();
-    } else {
-      idleTick += 1;
-      if (idleTick >= 3) {
-        idleTick = 0;
-        void refreshDashboardState();
-      }
+  if (!receivedInitialToolResult) {
+    await refreshDashboardState();
+  } else {
+    render();
+  }
+
+  // 延后 2 秒再静默同步云端实时用量，避免与侧边栏首屏渲染争抢 CPU/IO
+  window.setTimeout(() => {
+    if (!document.hidden) {
+      void refreshLiveUsage(true);
     }
   }, 2000);
+
+  // 自适应串行轮询：页面不可见时彻底暂停；仅依据当前视角任务决定 2.5 秒或 6 秒间隔
+  const scheduleNextPoll = () => {
+    if (state.pollTimer) {
+      window.clearTimeout(state.pollTimer);
+      state.pollTimer = undefined;
+    }
+    if (document.hidden) return;
+    const hasRunning = getFilteredJobs().some((j) => j.status === 'running');
+    const delayMs = hasRunning ? 2500 : 6000;
+    state.pollTimer = window.setTimeout(async () => {
+      if (document.hidden) return;
+      const activeTag = document.activeElement?.tagName || '';
+      if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag)) {
+        await refreshDashboardState();
+      }
+      scheduleNextPoll();
+    }, delayMs);
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (state.pollTimer) {
+        window.clearTimeout(state.pollTimer);
+        state.pollTimer = undefined;
+      }
+    } else {
+      void refreshDashboardState().finally(() => scheduleNextPoll());
+    }
+  });
+
+  scheduleNextPoll();
 }
 
 void bootstrap();

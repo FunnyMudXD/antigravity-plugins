@@ -176,6 +176,39 @@ function normalizeRateWindow(win, nowSec) {
   };
 }
 
+/** 读取单个会话日志尾部数据的最大字节数（256 KB），避免整文件读取数十 MB 日志 */
+const SESSION_TAIL_READ_BYTES = 256 * 1024;
+
+/** 默认 codexProfile 内存缓存有效期（30 秒），降低高频轮询时的同步磁盘扫描开销 */
+const PROFILE_CACHE_TTL_MS = 30 * 1000;
+
+/**
+ * 仅读取文件末尾指定字节数的 UTF-8 文本，避免对超大 .jsonl 会话日志执行整文件读取
+ * @param {string} filePath 文件绝对路径
+ * @param {number} maxBytes 最大读取字节数
+ * @returns {string} 文件末尾文本内容
+ */
+function readFileTailUtf8(filePath, maxBytes = SESSION_TAIL_READ_BYTES) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    if (stat.size <= 0) return '';
+    const readLen = Math.min(stat.size, maxBytes);
+    const startOffset = stat.size - readLen;
+    const buffer = Buffer.allocUnsafe(readLen);
+    const bytesRead = fs.readSync(fd, buffer, 0, readLen, startOffset);
+    const text = buffer.toString('utf8', 0, bytesRead);
+    // 若从文件中间截断读取，丢弃首段可能不完整的半行，防止 JSON 解析报错
+    if (startOffset > 0) {
+      const firstNewline = text.indexOf('\n');
+      return firstNewline >= 0 ? text.slice(firstNewline + 1) : '';
+    }
+    return text;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * 从最近会话日志中提取最新的 5 小时用量（primary）与 7 天周用量（secondary）快照
  * @param {string} codexHome codex 配置根目录
@@ -187,13 +220,13 @@ function readLatestRateLimits(codexHome) {
     ...collectSessionJsonlFiles(path.join(codexHome, 'archived_sessions')),
   ]
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, 20);
+    .slice(0, 10);
 
   const nowSec = Math.floor(Date.now() / 1000);
 
   for (const item of candidates) {
     try {
-      const lines = fs.readFileSync(item.filePath, 'utf8').split(/\r?\n/);
+      const lines = readFileTailUtf8(item.filePath).split(/\r?\n/);
       // 从末尾倒序扫描，确保取到该会话里最新一条 rate_limits
       for (let i = lines.length - 1; i >= 0; i -= 1) {
         const line = lines[i];
@@ -222,6 +255,10 @@ function readLatestRateLimits(codexHome) {
 
 /** 最近一次通过 app-server 拉取的云端实时用量缓存（避免高频轮询重复拉起子进程） */
 let cachedLiveUsage = null;
+
+/** 默认 codexHome 下的 codexProfile 短周期缓存（传入 customCodexHome 时不走缓存） */
+let cachedDefaultProfile = null;
+let cachedDefaultProfileAt = 0;
 
 /**
  * 彻底终止一次性探测用的子进程树，防止 Windows 下残留后台进程
@@ -335,6 +372,9 @@ export function fetchLiveCodexRateLimits(timeoutMs = 15000) {
           resetCreditsCount: Number(msg.result?.rateLimitResetCredits?.availableCount || 0),
         };
         cachedLiveUsage = liveUsage;
+        // 实时用量更新后主动失效 profile 缓存，确保下次读取立即可见最新数据
+        cachedDefaultProfile = null;
+        cachedDefaultProfileAt = 0;
         finish(null, liveUsage);
       }
     });
@@ -354,12 +394,19 @@ export function fetchLiveCodexRateLimits(timeoutMs = 15000) {
  * @returns {object} codexProfile 结构化对象
  */
 export function readCodexProfile(customCodexHome) {
+  const useCache = !customCodexHome;
+  if (useCache && cachedDefaultProfile && Date.now() - cachedDefaultProfileAt < PROFILE_CACHE_TTL_MS) {
+    return structuredClone(cachedDefaultProfile);
+  }
+
   const codexHome = resolveCodexHome(customCodexHome);
   const toml = readCodexConfigToml(codexHome);
   const account = readCodexAccount(codexHome);
-  const localUsage = readLatestRateLimits(codexHome);
-  // 单元测试传入自定义目录时不使用全局 live 缓存，确保测试隔离
-  const usage = !customCodexHome && cachedLiveUsage ? structuredClone(cachedLiveUsage) : localUsage;
+  // 已有云端实时用量缓存时跳过全盘扫描 sessions/*.jsonl，大幅降低轮询 I/O 阻塞
+  const usage =
+    useCache && cachedLiveUsage
+      ? structuredClone(cachedLiveUsage)
+      : readLatestRateLimits(codexHome);
   const availableModels = readAvailableModels(codexHome);
 
   // 若 auth.json 未给出套餐类型但 rate_limits 里有，则补全
@@ -367,7 +414,7 @@ export function readCodexProfile(customCodexHome) {
     account.planType = usage.planType;
   }
 
-  return {
+  const profile = {
     defaultModel: toml.defaultModel,
     reasoningEffort: toml.reasoningEffort,
     serviceTier: toml.serviceTier,
@@ -375,4 +422,11 @@ export function readCodexProfile(customCodexHome) {
     account,
     usage,
   };
+
+  if (useCache) {
+    cachedDefaultProfile = structuredClone(profile);
+    cachedDefaultProfileAt = Date.now();
+  }
+
+  return profile;
 }

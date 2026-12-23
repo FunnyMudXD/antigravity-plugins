@@ -84,9 +84,11 @@ export function getSkillSearchRoots(cwd = '') {
  * 扫描并去重汇总本机及当前项目可用的技能清单
  * @param {string} [cwd] 当前项目工作区目录（可选）
  * @param {Array<{ dir: string, codexNative: boolean, scope: string }>} [customRoots] 测试用自定义目录
+ * @param {{ includeSubFiles?: boolean }} [options] 扫描选项（UI 列表展示可关闭子目录扫描提速）
  * @returns {Array<object>} 技能详情数组（按名称排序）
  */
-export function listAvailableSkills(cwd = '', customRoots = null) {
+export function listAvailableSkills(cwd = '', customRoots = null, options = {}) {
+  const includeSubFiles = options.includeSubFiles !== false;
   const roots = Array.isArray(customRoots) ? customRoots : getSkillSearchRoots(cwd);
   const byName = new Map();
 
@@ -132,8 +134,8 @@ export function listAvailableSkills(cwd = '', customRoots = null) {
         scope: root.scope,
         skillDir,
         skillMdPath,
-        scripts: listSkillSubFiles(skillDir, 'scripts'),
-        references: listSkillSubFiles(skillDir, 'references'),
+        scripts: includeSubFiles ? listSkillSubFiles(skillDir, 'scripts') : [],
+        references: includeSubFiles ? listSkillSubFiles(skillDir, 'references') : [],
         inCodexNativeDir: Boolean(root.codexNative),
       });
     }

@@ -41,22 +41,59 @@ export class JobStore {
   }
 
   /**
-   * 从磁盘恢复历史任务；若上次进程异常退出仍有残留 running 状态，自动标记为 interrupted
+   * 补齐历史或新创建任务对象缺失的扩展字段，保证旧版 jobs.json 平滑向后兼容
+   * @param {object} item 原始任务对象
+   * @returns {object} 补齐字段后的任务对象
+   */
+  #normalizeJobFields(item) {
+    const fallbackTs = item.updatedAt || item.createdAt || new Date().toISOString();
+    const idleTimeout = Number(item.idleTimeoutSec);
+    return {
+      ...item,
+      slimRuntime: item.slimRuntime === true,
+      slimFallback: item.slimFallback === true,
+      ephemeral: item.ephemeral === true,
+      handoffToBackground: item.handoffToBackground === true,
+      ackedStatus: typeof item.ackedStatus === 'string' ? item.ackedStatus : '',
+      ackedStallCount: Number.isSafeInteger(item.ackedStallCount) && item.ackedStallCount >= 0
+        ? item.ackedStallCount : 0,
+      idleTimeoutSec: Number.isFinite(idleTimeout) && idleTimeout >= 0 ? idleTimeout : 90,
+      lastEventAt: item.lastEventAt || fallbackTs,
+      stalled: Boolean(item.stalled),
+      stallCount: Number.isFinite(Number(item.stallCount)) ? Number(item.stallCount) : 0,
+      schemaPreset: String(item.schemaPreset || ''),
+      structuredResult: item.structuredResult ?? null,
+      schemaError: String(item.schemaError || ''),
+      noChangesWarning: Boolean(item.noChangesWarning),
+    };
+  }
+
+  /**
+   * 恢复磁盘任务，迁移旧版终态的已读标记，并将重启中断的任务标为失败。
    */
   #loadFromDisk() {
     try {
       if (!fs.existsSync(this.filePath)) return;
       const list = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
       if (!Array.isArray(list)) return;
-      for (const item of list) {
-        if (!item || !item.id) continue;
-        if (item.status === 'running') {
+      let migrated = false;
+      for (const rawItem of list) {
+        if (!rawItem || !rawItem.id) continue;
+        const item = this.#normalizeJobFields(rawItem);
+        // 必须检查原始字段，显式空字符串代表新版未读任务，重启中断也应保留提醒。
+        if (!Object.hasOwn(rawItem, 'ackedStatus') && ['completed', 'failed'].includes(item.status)) {
+          item.ackedStatus = item.status;
+          migrated = true;
+        } else if (item.status === 'running') {
           item.status = 'failed';
+          item.stalled = false;
           item.error = item.error || 'MCP Server 重启导致该任务中断';
           item.finishedAt = item.finishedAt || new Date().toISOString();
         }
         this.jobs.set(item.id, item);
       }
+      // Hook 直接读取磁盘，完整加载后一次写回，避免它看到迁移前的记录。
+      if (migrated) this.#persist();
     } catch {
       // 历史文件损坏时静默忽略，避免阻塞服务启动
     }
@@ -66,6 +103,8 @@ export class JobStore {
    * 将当前任务列表持久化到磁盘，按创建时间倒序裁剪至上限
    */
   #persist() {
+    // 不同实例各用独立的同目录临时文件，避免并发写入互相截断。
+    const tempPath = `${this.filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     try {
       fs.mkdirSync(this.dataDir, { recursive: true });
       const sorted = this.listJobs().slice(0, MAX_STORED_JOBS);
@@ -76,11 +115,20 @@ export class JobStore {
           this.jobs.delete(id);
         }
       }
-      const tempPath = `${this.filePath}.tmp`;
       fs.writeFileSync(tempPath, JSON.stringify(sorted, null, 2), 'utf8');
-      fs.renameSync(tempPath, this.filePath);
+      // Windows 上直接替换已有目标，遇短暂文件占用时有限重试，绝不先删除旧快照。
+      for (let attempt = 0; ; attempt++) {
+        try {
+          fs.renameSync(tempPath, this.filePath);
+          break;
+        } catch (err) {
+          if (process.platform !== 'win32' || attempt >= 2 || !['EPERM', 'EACCES', 'EBUSY'].includes(err.code)) throw err;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+        }
+      }
     } catch {
       // 磁盘写入失败不应中断主任务执行
+      try { fs.unlinkSync(tempPath); } catch { /* 临时文件可能尚未创建。 */ }
     }
   }
 
@@ -92,6 +140,7 @@ export class JobStore {
   createJob(params) {
     const id = `job_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const now = new Date().toISOString();
+    const parsedIdle = Number(params.idleTimeoutSec);
     const job = {
       id,
       kind: params.kind || 'exec',
@@ -114,6 +163,20 @@ export class JobStore {
       rolledBack: false,
       rolledBackAt: '',
       threadId: params.threadId || '',
+      idleTimeoutSec: Number.isFinite(parsedIdle) && parsedIdle >= 0 ? parsedIdle : 90,
+      lastEventAt: now,
+      stalled: false,
+      stallCount: 0,
+      slimRuntime: params.slimRuntime === true,
+      slimFallback: params.slimFallback === true,
+      ephemeral: params.ephemeral === true,
+      handoffToBackground: false,
+      ackedStatus: '',
+      ackedStallCount: 0,
+      schemaPreset: String(params.schemaPreset || '').trim(),
+      structuredResult: null,
+      schemaError: '',
+      noChangesWarning: false,
       createdAt: now,
       updatedAt: now,
       finishedAt: '',
@@ -158,6 +221,43 @@ export class JobStore {
   }
 
   /**
+   * 记录运行模式变化，不刷新心跳，以免交接后台时误清停滞告警。
+   * @param {string} jobId 任务编号
+   * @param {object} flags 回退或同步转后台标记
+   * @returns {object|null} 最新任务快照
+   */
+  updateRuntimeFlags(jobId, flags) {
+    const job = this.jobs.get(jobId);
+    if (job?.status === 'running') {
+      if (flags.slimFallback) {
+        job.slimFallback = true;
+        job.slimRuntime = false;
+      }
+      if (flags.handoffToBackground) job.handoffToBackground = true;
+      this.#persist();
+    }
+    return this.getJob(jobId);
+  }
+
+  /**
+   * 确认详情中已读的终态或当前停滞次数，保留后续新告警的通知机会。
+   * @param {string} jobId 任务编号
+   * @returns {object|null} 确认后的任务快照，任务不存在时返回空值
+   */
+  ackJobNotifications(jobId) {
+    const job = this.jobs.get(jobId);
+    if (!job) return null;
+    const status = job.stalled && job.status === 'running' ? 'stalled' : job.status;
+    if (['completed', 'failed', 'stalled'].includes(status) &&
+        (job.ackedStatus !== status || job.ackedStallCount !== job.stallCount)) {
+      job.ackedStatus = status;
+      job.ackedStallCount = job.stallCount;
+      this.#persist();
+    }
+    return this.getJob(jobId);
+  }
+
+  /**
    * 绑定任务对应的运行中子进程，用于后续取消操作
    * @param {string} jobId 任务 ID
    * @param {import('node:child_process').ChildProcess} child 子进程对象
@@ -175,6 +275,50 @@ export class JobStore {
   }
 
   /**
+   * 刷新运行中任务的最近活动心跳时间，并在任务重新活跃时清除停滞标记
+   * @param {string} jobId 任务 ID
+   */
+  touchActivity(jobId) {
+    const job = this.jobs.get(jobId);
+    if (!job) return;
+    const now = new Date().toISOString();
+    job.lastEventAt = now;
+    job.updatedAt = now;
+    if (job.stalled) {
+      job.stalled = false;
+      // 恢复输出后立即撤销磁盘上的旧告警，避免 Hook 持续提醒。
+      this.#persist();
+    }
+  }
+
+  /**
+   * 标记运行中任务进入静默停滞状态，记录警告事件并立即唤醒阻塞中的 waitForJob
+   * @param {string} jobId 任务 ID
+   * @param {number} idleSec 已连续静默的秒数
+   * @param {string} [lastEventSummary] 最近一条有效事件摘要
+   * @returns {object|null} 更新后的任务快照
+   */
+  markStalled(jobId, idleSec, lastEventSummary = '') {
+    const job = this.jobs.get(jobId);
+    if (!job || job.status !== 'running') return null;
+    const safeIdle = Math.max(0, Math.round(Number(idleSec) || 0));
+    job.stalled = true;
+    job.stallCount = (Number(job.stallCount) || 0) + 1;
+    const detail = lastEventSummary
+      ? `已连续 ${safeIdle} 秒未收到新输出，最近事件：${lastEventSummary}`
+      : `已连续 ${safeIdle} 秒未收到新输出，请评估是否继续等待或终止任务`;
+    this.appendEvent(jobId, {
+      type: 'stall',
+      title: '任务疑似停滞',
+      detail,
+    });
+    this.#persist();
+    // 立刻唤醒长等待，使主模型及时获知停滞信号
+    this.#notifyWaiters(jobId);
+    return this.getJob(jobId);
+  }
+
+  /**
    * 向任务追加一条结构化时间线事件，并更新时间戳
    * @param {string} jobId 任务 ID
    * @param {object} event 事件对象 { type, title, detail }
@@ -183,9 +327,10 @@ export class JobStore {
     const job = this.jobs.get(jobId);
     if (!job) return;
     const now = new Date().toISOString();
+    const type = event.type || 'info';
     job.events.push({
       ts: now,
-      type: event.type || 'info',
+      type,
       title: String(event.title || '').slice(0, 120),
       detail: String(event.detail || '').slice(0, 400),
     });
@@ -193,6 +338,10 @@ export class JobStore {
       job.events = job.events.slice(-MAX_EVENTS_PER_JOB);
     }
     job.updatedAt = now;
+    // 非 stall 告警事件均视为子进程活跃心跳，同步刷新 lastEventAt 并复位 stalled 状态
+    if (type !== 'stall') {
+      this.touchActivity(jobId);
+    }
   }
 
   /**
@@ -214,7 +363,7 @@ export class JobStore {
       const merged = new Set([...job.commandsRun, ...patch.commandsRun]);
       job.commandsRun = Array.from(merged);
     }
-    job.updatedAt = new Date().toISOString();
+    this.touchActivity(jobId);
   }
 
   /**
@@ -233,12 +382,18 @@ export class JobStore {
     }
     const now = new Date().toISOString();
     job.status = status;
+    job.stalled = false;
     job.finishedAt = now;
     job.updatedAt = now;
     if (details.exitCode !== undefined) job.exitCode = details.exitCode;
     if (details.threadId) job.threadId = details.threadId;
     if (details.lastMessage !== undefined) job.lastMessage = details.lastMessage;
     if (details.error !== undefined) job.error = details.error;
+    if (details.structuredResult !== undefined) job.structuredResult = details.structuredResult;
+    if (details.schemaError !== undefined) job.schemaError = details.schemaError;
+    if (details.noChangesWarning !== undefined) {
+      job.noChangesWarning = Boolean(details.noChangesWarning);
+    }
     if (Array.isArray(details.changedFiles)) {
       job.changedFiles = Array.from(new Set([...job.changedFiles, ...details.changedFiles]));
     }
@@ -289,7 +444,7 @@ export class JobStore {
    */
   waitForJob(jobId, waitSec = 0) {
     const current = this.getJob(jobId);
-    const clampedSec = Math.max(0, Math.min(180, Math.round(Number(waitSec) || 0)));
+    const clampedSec = Math.max(0, Math.min(180, Number(waitSec) || 0));
     if (!current || current.status !== 'running' || clampedSec <= 0) {
       return Promise.resolve(current);
     }
@@ -453,10 +608,12 @@ export class JobStore {
       let deletedCount = 0;
       for (const [id, job] of this.jobs.entries()) {
         if (job.status !== 'running') {
-          // 当同时传入 conversationId 或 jobIds 时取并集匹配，确保侧边栏中补绑的无对话 ID 任务也能被一并清理
+          // 当同时传入 conversationId 或 jobIds 时：严禁通过 jobIds 误删已明确归属于其他对话的任务
           if (convFilter || targetJobIds.size > 0) {
-            const matchConv = Boolean(convFilter) && String(job.conversationId || '').trim() === convFilter;
-            const matchJobId = targetJobIds.has(id);
+            const jobConv = String(job.conversationId || '').trim();
+            const matchConv = Boolean(convFilter) && jobConv === convFilter;
+            const matchJobId =
+              targetJobIds.has(id) && (!jobConv || (Boolean(convFilter) && jobConv === convFilter));
             if (!matchConv && !matchJobId) {
               continue;
             }
@@ -488,19 +645,26 @@ export class JobStore {
   }
 
   /**
-   * 获取单个任务快照（附带实时已耗时秒数）
+   * 获取单个任务快照（附带实时已耗时秒数与静默秒数，兼容旧版历史字段）
    * @param {string} jobId 任务 ID
    * @returns {object|null} 任务副本
    */
   getJob(jobId) {
-    const job = this.jobs.get(jobId);
-    if (!job) return null;
+    const rawJob = this.jobs.get(jobId);
+    if (!rawJob) return null;
+    const job = this.#normalizeJobFields(rawJob);
     const endMs = job.finishedAt ? Date.parse(job.finishedAt) : Date.now();
     const startMs = Date.parse(job.createdAt);
     const elapsedSec = Number.isFinite(startMs) ? Math.max(0, Math.round((endMs - startMs) / 1000)) : 0;
+    const lastEvtMs = Date.parse(job.lastEventAt || job.updatedAt || job.createdAt);
+    const idleSec =
+      job.status === 'running' && Number.isFinite(lastEvtMs)
+        ? Math.max(0, Math.round((Date.now() - lastEvtMs) / 1000))
+        : 0;
     return {
       ...structuredClone(job),
       elapsedSec,
+      idleSec,
     };
   }
 

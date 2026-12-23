@@ -1,0 +1,10 @@
+{
+  "codex-bridge": {
+    "PreInvocation": [
+      { "type": "command", "command": "node hooks/codex-bridge-hook.mjs", "timeout": 5 }
+    ],
+    "Stop": [
+      { "type": "command", "command": "node hooks/codex-bridge-hook.mjs", "timeout": 5 }
+    ]
+  }
+}

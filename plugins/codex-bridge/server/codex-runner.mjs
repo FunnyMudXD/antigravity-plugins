@@ -3,10 +3,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { ALLOWED_SANDBOX_MODES, clampTimeout } from './config-store.mjs';
+import {
+  ALLOWED_REASONING_EFFORTS,
+  ALLOWED_SANDBOX_MODES,
+  clampIdleTimeout,
+  clampTimeout,
+} from './config-store.mjs';
+import {
+  buildSchemaPromptBlock,
+  extractStructuredJson,
+  resolveOutputSchema,
+} from './schema-presets.mjs';
 
-/** 允许透传的推理强度枚举 */
-export const ALLOWED_REASONING_EFFORTS = ['low', 'medium', 'high'];
+/** 复用并重新导出推理强度白名单，保证配置存储、工具契约与 CLI 参数构建使用单一真源 */
+export { ALLOWED_REASONING_EFFORTS };
+
+/** 同一二进制和子命令共享一次帮助探测，包括并发启动中的请求。 */
+const cliSupportCache = new Map();
 
 /** 允许出现在模型名、分支名、Commit SHA、Thread ID 中的安全字符白名单 */
 const SAFE_TOKEN_PATTERN = /^[a-zA-Z0-9._:/@~^-]+$/;
@@ -130,6 +143,97 @@ function runQuickCodexCommand(args, timeoutMs = 15000) {
       resolve({ exitCode: code, stdout, stderr });
     });
   });
+}
+
+/**
+ * 解析对应子命令的帮助选项，忽略正文中提及但实际不可用的标志。
+ * @param {'exec'|'resume'|'review'} kind 任务类型
+ * @returns {Promise<object>} 当前 CLI 的可用能力，探测异常时退回普通模式
+ */
+function detectCliSupport(kind) {
+  const key = resolveCodexBinary() + ':' + kind;
+  if (!cliSupportCache.has(key)) {
+    const command = kind === 'resume' ? ['exec', 'resume'] : [kind];
+    // 缓存同一份能力对象，首次启动失败时可以单独撤销精简能力。
+    const probe = runQuickCodexCommand([...command, '--help'], 8000)
+      .then(({ exitCode, stdout, stderr }) => exitCode === 0 ? stdout + '\n' + stderr : '')
+      .catch(() => '')
+      .then((help) => ({
+        slimRuntime: /(?:^|\s)--disable\b/m.test(help),
+        ephemeral: /^\s*(?:-\w,\s*)?--ephemeral\b/m.test(help),
+        outputSchema: /--output-schema\b/.test(help),
+      }));
+    cliSupportCache.set(key, probe);
+  }
+  return cliSupportCache.get(key);
+}
+
+/**
+ * 探测指定子命令是否支持精简参数。
+ * @param {string} kind 任务类型
+ * @returns {Promise<boolean>} 是否支持精简启动
+ */
+export async function detectSlimRuntimeSupport(kind = 'exec') {
+  return (await detectCliSupport(kind)).slimRuntime;
+}
+
+/**
+ * 探测指定子命令是否支持临时会话，续聊必须使用已有持久化会话。
+ * @param {string} kind 任务类型
+ * @returns {Promise<boolean>} 是否可传递临时会话标志
+ */
+export async function detectEphemeralSupport(kind = 'exec') {
+  return kind !== 'resume' && (await detectCliSupport(kind)).ephemeral;
+}
+
+/** 重置共用的子命令能力及精简回退缓存，供测试或切换 CLI 后重新探测。 */
+export function resetRuntimeSupportCache() {
+  cliSupportCache.clear();
+}
+
+/**
+ * 只读取用户配置中 MCP 表头的安全名称，不解析或转发服务地址、令牌等配置值。
+ * @returns {string[]} 去重的服务名列表，文件不存在或不可读时返回空数组
+ */
+function readMcpServerNames() {
+  try {
+    const home = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
+    const config = fs.readFileSync(path.join(home, 'config.toml'), 'utf8');
+    const names = new Set();
+    // 限定为安全的 TOML 键，防止本地配置内容被 Windows 命令解释器执行。
+    const header = /^\s*\[\s*mcp_servers\s*\.\s*(["']?)([\w-]+)\1\s*\]\s*(?:#.*)?$/gm;
+    for (const match of config.matchAll(header)) names.add(match[2]);
+    return [...names];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 仅识别精简选项引起的启动错误，避免把业务失败当成可重试的参数错误。
+ * @param {string} stderr 首次启动的标准错误输出
+ * @returns {boolean} 是否应撤销精简模式
+ */
+function isSlimOptionError(stderr) {
+  return stderr.split(/\r?\n/).some((line) =>
+    /unknown|unexpected|unrecognized|unsupported|not supported|invalid (?:value|key|config|option|argument)/i.test(line) &&
+    /--disable\b|model_verbosity|memories\b|plugins\b|mcp_servers\b/i.test(line));
+}
+
+/**
+ * 探测本机 codex 子命令是否支持 --output-schema 参数，并在进程生命周期内缓存结果
+ * @param {'exec'|'review'} subcommand 子命令名称
+ * @returns {Promise<boolean>} 是否原生支持 --output-schema
+ */
+export async function detectOutputSchemaSupport(subcommand = 'exec') {
+  return (await detectCliSupport(subcommand === 'review' ? 'review' : 'exec')).outputSchema;
+}
+
+/**
+ * 清空 CLI --output-schema 能力探测缓存（主要供自动化测试使用）
+ */
+export function resetOutputSchemaSupportCache() {
+  resetRuntimeSupportCache();
 }
 
 /**
@@ -639,6 +743,22 @@ export function collectGitDiffSummary(cwd, baselineMtimes = null) {
 }
 
 /**
+ * 计算实际生效的静默卡死检测毫秒数；仅当显式传入有效非负数字覆写值时才覆盖 idleTimeoutSec
+ * @param {number|string|undefined} idleTimeoutSec 静默超时秒数（0 表示关闭）
+ * @param {number|string|null|undefined} overrideMs 测试覆写毫秒数（可选）
+ * @returns {number} 毫秒数（0 表示不启用）
+ */
+export function resolveEffectiveIdleTimeoutMs(idleTimeoutSec, overrideMs = null) {
+  if (overrideMs !== null && overrideMs !== undefined && overrideMs !== '') {
+    const parsed = Number(overrideMs);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return clampIdleTimeout(idleTimeoutSec, 90) * 1000;
+}
+
+/**
  * 校验并拼接 `codex exec` / `codex exec resume` / `codex review` 命令参数并启动执行
  * @param {object} options 执行选项
  * @param {import('./job-store.mjs').JobStore} jobStore 任务存储实例
@@ -659,7 +779,13 @@ export async function executeCodexTask(options, jobStore) {
     sandbox = 'workspace-write',
     worktree = false,
     timeoutSec = 300,
+    idleTimeoutSec = 90,
+    autoCancelOnStall = false,
+    outputSchema = null,
+    schemaPreset = '',
     background = false,
+    slimRuntime = true,
+    ephemeral = false,
     skipGitRepoCheck = false,
     skills = [],
     missingSkills = [],
@@ -671,6 +797,10 @@ export async function executeCodexTask(options, jobStore) {
     reviewMode = 'uncommitted',
     baseBranch = '',
     commitSha = '',
+    _stallCheckIntervalMs = 5000,
+    _idleTimeoutMs = null,
+    _forcePromptSchemaFallback = false,
+    _spawnFn = spawnCodex,
   } = options;
 
   validateExecutionParams({
@@ -698,89 +828,148 @@ export async function executeCodexTask(options, jobStore) {
 
   const effectiveSandbox = kind === 'review' ? 'read-only' : sandbox;
   const effectiveTimeoutSec = clampTimeout(timeoutSec, 300);
+  const effectiveIdleTimeoutSec = clampIdleTimeout(idleTimeoutSec, 90);
+  const effectiveIdleTimeoutMs = resolveEffectiveIdleTimeoutMs(effectiveIdleTimeoutSec, _idleTimeoutMs);
+  // 仅在需要附加选项时探测，续聊不继承全局临时会话设置。
+  const capabilities = slimRuntime ? await detectCliSupport(kind) : null;
+  const useSlim = Boolean(capabilities?.slimRuntime);
+  const useEphemeral = ephemeral && await detectEphemeralSupport(kind);
 
-  // 写码类非 worktree 任务启动前拍摄无侵入 Git 快照，同时拿到脏文件基线用于精准差集与安全回滚
-  let baselineMtimes = null;
-  let persistedCheckpoint = null;
-  if (effectiveSandbox === 'workspace-write' && !worktree) {
-    const snap = await captureGitCheckpoint(cwd);
-    baselineMtimes = snap.baselineMtimes;
-    if (snap.isGitRepo) {
-      persistedCheckpoint = {
-        isGitRepo: true,
-        gitRoot: snap.gitRoot,
-        headSha: snap.headSha,
-        stashSha: snap.stashSha,
-        preUntrackedFiles: snap.preUntrackedFiles,
-        postFileMtimes: {},
-      };
+  // 解析输出契约（resume 模式继续原对话，不重传 --output-schema）
+  const resolvedContract =
+    kind === 'exec' || kind === 'review'
+      ? resolveOutputSchema({ outputSchema, schemaPreset })
+      : { schema: null, presetName: '' };
+
+  let schemaFile = '';
+  let effectivePrompt = String(prompt || '');
+  if (resolvedContract.schema) {
+    const canUseNativeSchemaFlag =
+      !_forcePromptSchemaFallback && (await detectOutputSchemaSupport(kind === 'review' ? 'review' : 'exec'));
+    if (canUseNativeSchemaFlag) {
+      schemaFile = path.join(os.tmpdir(), `codex-bridge-schema-${crypto.randomBytes(6).toString('hex')}.json`);
+      fs.writeFileSync(schemaFile, JSON.stringify(resolvedContract.schema, null, 2), 'utf8');
+    } else {
+      // 当前 CLI 不支持 --output-schema 时，自动降级为在 Prompt 末尾附加 JSON 契约指令
+      effectivePrompt = `${effectivePrompt}${buildSchemaPromptBlock(resolvedContract.schema)}`;
     }
   }
 
-  // 为 exec / resume 创建临时文件，用 -o 稳定捕获最终回复，避免 JSONL 截断丢失
-  const lastMsgFile =
-    kind === 'exec' || kind === 'resume'
-      ? path.join(os.tmpdir(), `codex-bridge-last-${crypto.randomBytes(6).toString('hex')}.txt`)
-      : '';
+  let baselineMtimes = null;
+  let persistedCheckpoint = null;
+  let lastMsgFile = '';
+  let argOptions;
+  let job = null;
 
-  const args = buildCodexArgs({
-    kind,
-    cwd,
-    model,
-    reasoningEffort,
-    sandbox: effectiveSandbox,
-    worktree,
-    addDirs: validatedAddDirs,
-    skipGitRepoCheck,
-    enableGeminiFallback,
-    threadId,
-    useLast,
-    reviewMode,
-    baseBranch,
-    commitSha,
-    lastMsgFile,
-    hasPrompt: Boolean(String(prompt).trim()),
-  });
+  try {
+    // 写码类非 worktree 任务启动前拍摄无侵入 Git 快照，同时拿到脏文件基线用于精准差集与安全回滚
+    if (effectiveSandbox === 'workspace-write' && !worktree) {
+      const snap = await captureGitCheckpoint(cwd);
+      baselineMtimes = snap.baselineMtimes;
+      if (snap.isGitRepo) {
+        persistedCheckpoint = {
+          isGitRepo: true,
+          gitRoot: snap.gitRoot,
+          headSha: snap.headSha,
+          stashSha: snap.stashSha,
+          preUntrackedFiles: snap.preUntrackedFiles,
+          postFileMtimes: {},
+        };
+      }
+    }
 
-  const job = jobStore.createJob({
-    kind,
-    source,
-    prompt,
-    cwd,
-    conversationId,
-    conversationTitle,
-    projectName,
-    presetId,
-    model,
-    sandbox: effectiveSandbox,
-    worktree: kind === 'exec' ? Boolean(worktree) : false,
-    skills: Array.isArray(skills) ? skills : [],
-    missingSkills: Array.isArray(missingSkills) ? missingSkills : [],
-    rulesMeta,
-    addDirs: validatedAddDirs,
-    checkpoint: persistedCheckpoint,
-    threadId,
-  });
+    // 为 exec / resume 创建临时文件，用 -o 稳定捕获最终回复，避免 JSONL 截断丢失
+    lastMsgFile =
+      kind === 'exec' || kind === 'resume'
+        ? path.join(os.tmpdir(), `codex-bridge-last-${crypto.randomBytes(6).toString('hex')}.txt`)
+        : '';
 
-  const completionPromise = new Promise((resolve) => {
-    const child = spawnCodex(args, {
+    argOptions = {
+      kind,
+      slimRuntime: useSlim,
+      ephemeral: useEphemeral,
       cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      model,
+      reasoningEffort,
+      sandbox: effectiveSandbox,
+      worktree,
+      addDirs: validatedAddDirs,
+      skipGitRepoCheck,
+      enableGeminiFallback,
+      threadId,
+      useLast,
+      reviewMode,
+      baseBranch,
+      commitSha,
+      lastMsgFile,
+      outputSchemaFile: schemaFile,
+      hasPrompt: Boolean(effectivePrompt.trim()),
+    };
+
+    job = jobStore.createJob({
+      kind,
+      slimRuntime: useSlim,
+      slimFallback: slimRuntime && !useSlim,
+      ephemeral: useEphemeral,
+      source,
+      prompt: effectivePrompt,
+      cwd,
+      conversationId,
+      conversationTitle,
+      projectName,
+      presetId,
+      model,
+      sandbox: effectiveSandbox,
+      worktree: kind === 'exec' ? Boolean(worktree) : false,
+      skills: Array.isArray(skills) ? skills : [],
+      missingSkills: Array.isArray(missingSkills) ? missingSkills : [],
+      rulesMeta,
+      addDirs: validatedAddDirs,
+      checkpoint: persistedCheckpoint,
+      threadId,
+      idleTimeoutSec: effectiveIdleTimeoutSec,
+      schemaPreset: resolvedContract.presetName,
     });
+  } catch (err) {
+    // 启动前任意阶段失败时立即回收临时 Schema 文件，避免残留
+    cleanupTempFile(schemaFile);
+    throw err;
+  }
+
+  // 回退沿用同一任务、契约文件、快照及硬超时截止时间。
+  const deadline = Date.now() + effectiveTimeoutSec * 1000;
+  /**
+   * 启动一次 CLI，只有精简参数被拒绝时才允许再次进入。
+   * @param {Function} resolve 将最终任务快照交给原始调用方
+   */
+  function runAttempt(resolve) {
+    let child;
+    try {
+      child = _spawnFn(buildCodexArgs(argOptions), {
+        cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (spawnErr) {
+      cleanupTempFile(lastMsgFile);
+      cleanupTempFile(schemaFile);
+      const finished = jobStore.finishJob(job.id, 'failed', {
+        error: `启动 codex 进程失败: ${spawnErr.message}`,
+      });
+      resolve(finished);
+      return;
+    }
     jobStore.attachProcess(job.id, child);
 
     let stdoutBuffer = '';
     let rawStdout = '';
     let rawStderr = '';
     let timedOut = false;
+    let stalledCancelled = false;
+    let lastActivityMs = Date.now();
+    let stallNotified = false;
+    let lastEventSummary = '';
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      jobStore.appendEvent(job.id, {
-        type: 'error',
-        title: '任务执行超时',
-        detail: `已超过 ${effectiveTimeoutSec} 秒上限，正在终止进程`,
-      });
+    const terminateChildTree = () => {
       if (child.pid && process.platform === 'win32') {
         spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
           stdio: 'ignore',
@@ -793,26 +982,76 @@ export async function executeCodexTask(options, jobStore) {
           // 忽略已退出进程错误
         }
       }
-    }, effectiveTimeoutSec * 1000);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      jobStore.appendEvent(job.id, {
+        type: 'error',
+        title: '任务执行超时',
+        detail: `已超过 ${effectiveTimeoutSec} 秒上限，正在终止进程`,
+      });
+      terminateChildTree();
+    }, Math.max(0, deadline - Date.now()));
+
+    // 周期检测事件心跳是否静默超时，默认软告警并提前唤醒阻塞等待，仅在显式配置时自动终止
+    const stallCheckMs = Math.max(20, Math.min(5000, Number(_stallCheckIntervalMs) || 5000));
+    const stallTimer =
+      effectiveIdleTimeoutMs > 0
+        ? setInterval(() => {
+            if (timedOut || stalledCancelled || stallNotified) return;
+            // 若任务已被外部取消或结束，立刻停止静默检测以免产生竞态日志
+            const latestJob = jobStore.getJob(job.id);
+            if (!latestJob || latestJob.status !== 'running') {
+              clearInterval(stallTimer);
+              return;
+            }
+            const silentMs = Date.now() - lastActivityMs;
+            if (silentMs < effectiveIdleTimeoutMs) return;
+
+            stallNotified = true;
+            const idleSec = Math.max(1, Math.round(silentMs / 1000));
+            if (autoCancelOnStall) {
+              stalledCancelled = true;
+              jobStore.appendEvent(job.id, {
+                type: 'stall',
+                title: '任务静默超时并自动终止',
+                detail: `已连续 ${idleSec} 秒无新输出，已按 auto_cancel_on_stall 配置终止进程`,
+              });
+              terminateChildTree();
+              return;
+            }
+
+            jobStore.markStalled(job.id, idleSec, lastEventSummary);
+          }, stallCheckMs)
+        : null;
 
     // 通过 stdin 传递提示词，彻底规避 Windows 命令行长度上限和引号转义问题
     if (child.stdin) {
       // 防止子进程提前退出导致 EPIPE 未捕获异常打崩 MCP Server
       child.stdin.on('error', () => {});
-      if (String(prompt).trim()) {
-        child.stdin.write(String(prompt), 'utf8');
+      if (effectivePrompt.trim()) {
+        child.stdin.write(effectivePrompt, 'utf8');
       }
       child.stdin.end();
     }
 
     child.stdout?.on('data', (chunk) => {
       const text = chunk.toString('utf8');
+      if (text.trim()) {
+        lastActivityMs = Date.now();
+        stallNotified = false;
+        jobStore.touchActivity(job.id);
+      }
       rawStdout += text;
       stdoutBuffer += text;
       const lines = stdoutBuffer.split(/\r?\n/);
       stdoutBuffer = lines.pop() || '';
       for (const line of lines) {
-        handleStdoutLine(job.id, line, jobStore);
+        const evt = handleStdoutLine(job.id, line, jobStore);
+        if (evt) {
+          lastEventSummary = `${evt.title}${evt.detail ? `: ${evt.detail}` : ''}`.slice(0, 140);
+        }
       }
     });
 
@@ -825,17 +1064,23 @@ export async function executeCodexTask(options, jobStore) {
         .map((l) => l.trim())
         .filter((l) => l && !l.includes('could not create PATH aliases'));
       if (cleaned.length > 0) {
+        lastActivityMs = Date.now();
+        stallNotified = false;
+        const summary = cleaned.join(' | ').slice(0, 260);
+        lastEventSummary = summary.slice(0, 140);
         jobStore.appendEvent(job.id, {
           type: 'stderr',
           title: 'CLI 状态日志',
-          detail: cleaned.join(' | ').slice(0, 260),
+          detail: summary,
         });
       }
     });
 
     child.on('error', (err) => {
       clearTimeout(timer);
+      if (stallTimer) clearInterval(stallTimer);
       cleanupTempFile(lastMsgFile);
+      cleanupTempFile(schemaFile);
       const finished = jobStore.finishJob(job.id, 'failed', {
         error: `启动 codex 进程失败: ${err.message}`,
       });
@@ -844,8 +1089,26 @@ export async function executeCodexTask(options, jobStore) {
 
     child.on('close', async (code) => {
       clearTimeout(timer);
+      if (stallTimer) clearInterval(stallTimer);
+      // 出现过正常输出、被取消或超时时均不可重跑，避免重复执行已发生的写操作。
+      if (argOptions.slimRuntime && code !== null && code !== 0 && !rawStdout.trim() &&
+          !timedOut && !stalledCancelled && jobStore.getJob(job.id)?.status === 'running' &&
+          isSlimOptionError(rawStderr)) {
+        capabilities.slimRuntime = false;
+        argOptions.slimRuntime = false;
+        jobStore.appendEvent(job.id, {
+          type: 'lifecycle', title: '精简参数不兼容，正在使用标准模式重试',
+        });
+        // 重试前同步实际运行模式，让摘要能区分主动使用标准模式和精简回退。
+        jobStore.updateRuntimeFlags(job.id, { slimRuntime: false, slimFallback: true });
+        runAttempt(resolve);
+        return;
+      }
       if (stdoutBuffer.trim()) {
-        handleStdoutLine(job.id, stdoutBuffer, jobStore);
+        const evt = handleStdoutLine(job.id, stdoutBuffer, jobStore);
+        if (evt) {
+          lastEventSummary = `${evt.title}${evt.detail ? `: ${evt.detail}` : ''}`.slice(0, 140);
+        }
       }
 
       // 优先读取 -o 输出的最终消息，其次使用 JSONL 提取结果，最后兜底 stdout
@@ -858,6 +1121,7 @@ export async function executeCodexTask(options, jobStore) {
         }
       }
       cleanupTempFile(lastMsgFile);
+      cleanupTempFile(schemaFile);
 
       const current = jobStore.getJob(job.id);
       if (!finalMessage) {
@@ -879,26 +1143,53 @@ export async function executeCodexTask(options, jobStore) {
         postFileMtimes = snapshotFileMtimesObject(diffBaseDir, allTouched);
       }
 
-      if (timedOut) {
+      if (timedOut || stalledCancelled) {
+        const errorMsg = stalledCancelled
+          ? `任务静默超过 ${effectiveIdleTimeoutSec} 秒未响应，已自动终止`
+          : `任务执行超过 ${effectiveTimeoutSec} 秒超时终止`;
         const finished = jobStore.finishJob(job.id, 'failed', {
           exitCode: code,
           lastMessage: finalMessage,
           changedFiles: gitSummary.changedFiles,
           gitDiffStat: gitSummary.gitDiffStat,
           postFileMtimes,
-          error: `任务执行超过 ${effectiveTimeoutSec} 秒超时终止`,
+          error: errorMsg,
         });
         resolve(finished);
         return;
       }
 
       if (code === 0) {
+        // 若启用了结构化输出契约，尝试解析提取 JSON，失败时保留原始 lastMessage 并记录警告
+        let structuredResult = null;
+        let schemaError = '';
+        if (resolvedContract.schema) {
+          const extracted = extractStructuredJson(finalMessage);
+          if (extracted.ok) {
+            structuredResult = extracted.value;
+          } else {
+            schemaError = extracted.error;
+          }
+        }
+
+        // 写码任务默认防“空跑”检测：exec/resume 且 workspace-write 成功退出但改动文件列表为空
+        const mergedChanged = Array.from(
+          new Set([...(current?.changedFiles || []), ...(gitSummary.changedFiles || [])]),
+        );
+        const noChangesWarning =
+          effectiveSandbox === 'workspace-write' &&
+          (kind === 'exec' || kind === 'resume') &&
+          mergedChanged.length === 0;
+
         const finished = jobStore.finishJob(job.id, 'completed', {
           exitCode: code,
           lastMessage: finalMessage || 'Codex 已完成任务，未返回额外文本摘要。',
           changedFiles: gitSummary.changedFiles,
           gitDiffStat: gitSummary.gitDiffStat,
           postFileMtimes,
+          structuredResult,
+          schemaError,
+          noChangesWarning,
         });
         resolve(finished);
       } else {
@@ -919,7 +1210,8 @@ export async function executeCodexTask(options, jobStore) {
         resolve(finished);
       }
     });
-  });
+  }
+  const completionPromise = new Promise(runAttempt);
 
   if (background) {
     // 后台模式下立即返回任务快照，由调用方或 UI 通过 codex_job_status 轮询进度
@@ -951,13 +1243,28 @@ export function buildCodexArgs(params) {
     baseBranch,
     commitSha,
     lastMsgFile,
+    outputSchemaFile,
     hasPrompt,
   } = params;
 
   const safeEffort = ALLOWED_REASONING_EFFORTS.includes(reasoningEffort) ? reasoningEffort : '';
+  const runtimeArgs = [];
+  if (params.slimRuntime) {
+    // 只覆盖本次子进程的配置，保留用户桌面端配置和其他执行参数。
+    runtimeArgs.push(
+      '-c', 'model_verbosity=low',
+      '-c', 'memories.generate_memories=false',
+      '-c', 'memories.use_memories=false',
+      '--disable', 'memories', '--disable', 'plugins',
+    );
+    for (const name of readMcpServerNames()) {
+      runtimeArgs.push('-c', 'mcp_servers.' + name + '.enabled=false');
+    }
+  }
+  if (params.ephemeral && kind !== 'resume') runtimeArgs.push('--ephemeral');
 
   if (kind === 'review') {
-    const args = ['review'];
+    const args = ['review', ...runtimeArgs];
     if (model) {
       args.push('-c', `model="${model}"`);
     }
@@ -975,6 +1282,9 @@ export function buildCodexArgs(params) {
     } else {
       args.push('--uncommitted');
     }
+    if (outputSchemaFile) {
+      args.push('--output-schema', outputSchemaFile);
+    }
     if (hasPrompt) {
       args.push('-');
     }
@@ -982,7 +1292,9 @@ export function buildCodexArgs(params) {
   }
 
   if (kind === 'resume') {
-    const args = ['exec', 'resume', '--json'];
+    const args = ['exec', 'resume', '--json', ...runtimeArgs];
+    // resume 通过配置覆盖继承工作区写权限，避免返工时使用只读默认值。
+    if (sandbox === 'workspace-write') args.push('-c', 'sandbox_mode="workspace-write"');
     if (model) args.push('-m', model);
     if (safeEffort) args.push('-c', `model_reasoning_effort="${safeEffort}"`);
     if (lastMsgFile) args.push('-o', lastMsgFile);
@@ -996,7 +1308,7 @@ export function buildCodexArgs(params) {
   }
 
   // 默认 exec 模式
-  const args = ['exec', '--json', '--sandbox', sandbox, '-C', cwd];
+  const args = ['exec', '--json', '--sandbox', sandbox, '-C', cwd, ...runtimeArgs];
   if (model) args.push('-m', model);
   if (safeEffort) args.push('-c', `model_reasoning_effort="${safeEffort}"`);
   // 启用规则透传时，通过 Codex 原生回退配置识别项目级 GEMINI.md
@@ -1012,6 +1324,7 @@ export function buildCodexArgs(params) {
     }
   }
   if (skipGitRepoCheck) args.push('--skip-git-repo-check');
+  if (outputSchemaFile) args.push('--output-schema', outputSchemaFile);
   if (lastMsgFile) args.push('-o', lastMsgFile);
   args.push('-');
   return args;
@@ -1022,10 +1335,11 @@ export function buildCodexArgs(params) {
  * @param {string} jobId 任务 ID
  * @param {string} line 单行输出
  * @param {import('./job-store.mjs').JobStore} jobStore 任务仓库
+ * @returns {object|null} 解析出的结构化事件（如果有）
  */
 function handleStdoutLine(jobId, line, jobStore) {
   const parsed = parseCodexJsonlLine(line);
-  if (!parsed) return;
+  if (!parsed) return null;
 
   jobStore.updateJob(jobId, {
     threadId: parsed.threadId || undefined,
@@ -1036,7 +1350,9 @@ function handleStdoutLine(jobId, line, jobStore) {
 
   if (parsed.event) {
     jobStore.appendEvent(jobId, parsed.event);
+    return parsed.event;
   }
+  return null;
 }
 
 /**

@@ -4,6 +4,19 @@ import path from 'node:path';
 /** 允许的沙箱安全模式白名单，禁止透传 danger-full-access */
 export const ALLOWED_SANDBOX_MODES = ['read-only', 'workspace-write'];
 
+/** 允许透传的推理强度（思考强度）档位白名单，覆盖本机 Codex 模型支持范围 */
+export const ALLOWED_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+/**
+ * 清洗推理强度取值；空值或非法值统一归为空字符串（表示继承 ~/.codex/config.toml 默认值）
+ * @param {string|undefined|null} value 原始推理强度
+ * @returns {string} 合法推理强度或空字符串
+ */
+export function sanitizeReasoningEffort(value) {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return ALLOWED_REASONING_EFFORTS.includes(normalized) ? normalized : '';
+}
+
 /** 内置默认任务预设列表 */
 export const DEFAULT_PRESETS = [
   {
@@ -54,6 +67,41 @@ export const DEFAULT_PRESETS = [
 ];
 
 /**
+ * 限制静默超时秒数在合法范围内；传入 0 表示显式关闭静默卡死检测
+ * @param {number|string|undefined} value 输入值
+ * @param {number} [fallback=90] 兜底值
+ * @returns {number} 合法静默超时秒数（0 或 [15, 1800]）
+ */
+export function clampIdleTimeout(value, fallback = 90) {
+  if (value === 0 || value === '0') {
+    return 0;
+  }
+  if (value === undefined || value === null || value === '') {
+    return fallback;
+  }
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return fallback;
+  }
+  if (parsed === 0) {
+    return 0;
+  }
+  return Math.max(15, Math.min(1800, Math.round(parsed)));
+}
+
+/**
+ * 限制同步软等待时间，保留零值和小数秒，避免等待超过调用方指定的上限。
+ * @param {number|string} value 输入秒数
+ * @param {number} fallback 输入缺失或无效时使用的默认秒数
+ * @returns {number} 介于 0 和 150 之间的秒数
+ */
+export function clampSyncWait(value, fallback = 90) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return fallback;
+  const seconds = Number(value);
+  return Number.isFinite(seconds) ? Math.max(0, Math.min(150, seconds)) : fallback;
+}
+
+/**
  * 构造插件默认配置对象
  * @returns {object} 默认配置
  */
@@ -61,9 +109,16 @@ export function createDefaultConfig() {
   return {
     version: 1,
     defaultModel: '',
+    defaultReasoningEffort: '',
     defaultSandbox: 'workspace-write',
     defaultWorktree: false,
     defaultTimeoutSec: 300,
+    defaultIdleTimeoutSec: 90,
+    defaultSyncWaitSec: 90,
+    enableHooks: true,
+    slimRuntime: true,
+    ephemeral: false,
+    autoCancelOnStall: false,
     defaultCwd: '',
     skipGitRepoCheck: false,
     autoInjectRules: true,
@@ -97,8 +152,10 @@ function sanitizePreset(raw, index) {
     sandbox,
     worktree: mode === 'exec' ? Boolean(raw?.worktree) : false,
     model: String(raw?.model || '').trim(),
+    reasoningEffort: sanitizeReasoningEffort(raw?.reasoningEffort),
     timeoutSec,
     promptPrefix: String(raw?.promptPrefix || ''),
+    schemaPreset: String(raw?.schemaPreset || '').trim(),
   };
 }
 
@@ -124,8 +181,12 @@ export class ConfigStore {
    * @param {string} dataDir 插件持久化数据目录
    */
   constructor(dataDir) {
-    this.dataDir = dataDir;
-    this.filePath = path.join(dataDir, 'config.json');
+    const resolvedDir = String(dataDir || '').trim();
+    if (!resolvedDir) {
+      throw new Error('ConfigStore 需要非空的持久化数据目录 dataDir');
+    }
+    this.dataDir = path.resolve(resolvedDir);
+    this.filePath = path.join(this.dataDir, 'config.json');
     this.config = this.#loadFromDisk();
   }
 
@@ -136,7 +197,13 @@ export class ConfigStore {
   #loadFromDisk() {
     try {
       if (!fs.existsSync(this.filePath)) {
-        return createDefaultConfig();
+        // 首次启动就提供配置给只读 Hook，排他创建可避免覆盖其他实例刚保存的配置。
+        fs.mkdirSync(this.dataDir, { recursive: true });
+        try {
+          fs.writeFileSync(this.filePath, JSON.stringify(createDefaultConfig(), null, 2), { flag: 'wx' });
+        } catch (err) {
+          if (err.code !== 'EEXIST') throw err;
+        }
       }
       const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
       return this.#mergeAndSanitize(raw);
@@ -160,8 +227,19 @@ export class ConfigStore {
     }
 
     merged.defaultModel = String(merged.defaultModel || '').trim();
+    merged.defaultReasoningEffort = sanitizeReasoningEffort(merged.defaultReasoningEffort);
     merged.defaultWorktree = Boolean(merged.defaultWorktree);
     merged.defaultTimeoutSec = clampTimeout(merged.defaultTimeoutSec, base.defaultTimeoutSec);
+    merged.defaultSyncWaitSec = clampSyncWait(merged.defaultSyncWaitSec, base.defaultSyncWaitSec);
+    // 仅接受明确的布尔值，避免旧配置中的字符串意外开启临时会话。
+    for (const key of ['enableHooks', 'slimRuntime', 'ephemeral']) {
+      if (typeof merged[key] !== 'boolean') merged[key] = base[key];
+    }
+    merged.defaultIdleTimeoutSec = clampIdleTimeout(
+      merged.defaultIdleTimeoutSec,
+      base.defaultIdleTimeoutSec,
+    );
+    merged.autoCancelOnStall = Boolean(merged.autoCancelOnStall);
     merged.defaultCwd = String(merged.defaultCwd || '').trim();
     merged.skipGitRepoCheck = Boolean(merged.skipGitRepoCheck);
     // 默认开启 Antigravity 约束规则自动透传，仅在显式配置为 false 时关闭

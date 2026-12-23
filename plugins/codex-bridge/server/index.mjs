@@ -4,12 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { ConfigStore } from './config-store.mjs';
+import { ALLOWED_REASONING_EFFORTS, ConfigStore, clampSyncWait } from './config-store.mjs';
 import { JobStore } from './job-store.mjs';
 import { executeCodexTask, rollbackCodexJob, runCodexDoctor } from './codex-runner.mjs';
 import { fetchLiveCodexRateLimits, readCodexProfile } from './codex-account.mjs';
 import { listAvailableSkills, resolveSkillsPromptBlock } from './skill-resolver.mjs';
 import { resolveRulesPromptBlock } from './rule-resolver.mjs';
+import { listSchemaPresetNames, resolveOutputSchema } from './schema-presets.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,22 +21,32 @@ export const UI_RESOURCE_URI = 'ui://codex-bridge/app.html';
 export const UI_RESOURCE_MIME = 'text/html;profile=mcp-app';
 
 /**
- * 解析命令行中的 --data-dir 参数，用于确定插件持久化数据目录
+ * 解析命令行中的 --data-dir 参数，空值时回退到 PLUGIN_DATA 环境变量或默认持久化目录
  * @param {string[]} argv 命令行参数数组
+ * @param {NodeJS.ProcessEnv} [env=process.env] 环境变量对象
  * @returns {string} 数据目录绝对路径
  */
-function resolveDataDir(argv) {
+function resolveDataDir(argv, env = process.env) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg.startsWith('--data-dir=')) {
-      return arg.slice('--data-dir='.length).trim();
+      const value = arg.slice('--data-dir='.length).trim();
+      // 外部目录注册时宿主可能把 ${PLUGIN_DATA} 展开为空字符串，必须跳过空值并回退
+      if (value) return path.resolve(value);
+    } else if (arg === '--data-dir' && argv[i + 1]) {
+      const value = argv[i + 1].trim();
+      if (value) return path.resolve(value);
     }
-    if (arg === '--data-dir' && argv[i + 1]) {
-      return argv[i + 1].trim();
-    }
+  }
+  const envDir = env.CODEX_BRIDGE_DATA_DIR?.trim() || String(env?.PLUGIN_DATA || '').trim();
+  if (envDir) {
+    return path.resolve(envDir);
   }
   return path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'codex-bridge');
 }
+
+/** 单文件 UI HTML 内存缓存（按路径与 mtime 校验，避免每次打开侧边栏重复从磁盘读取） */
+let cachedUiHtml = { path: '', mtimeMs: 0, content: '' };
 
 /**
  * 读取打包后的 MCP App 单文件 HTML，支持环境变量热覆盖以便开发调试
@@ -50,12 +61,32 @@ function loadUiHtml() {
   if (!fs.existsSync(htmlPath)) {
     return `<!doctype html><html lang="zh-CN"><body><p style="font-family:sans-serif;padding:16px;">Codex 指挥台前端尚未构建，请在插件目录运行 <code>npm run build:ui</code>。</p></body></html>`;
   }
-  return fs.readFileSync(htmlPath, 'utf8');
+  try {
+    const mtimeMs = fs.statSync(htmlPath).mtimeMs;
+    if (cachedUiHtml.path === htmlPath && cachedUiHtml.mtimeMs === mtimeMs && cachedUiHtml.content) {
+      return cachedUiHtml.content;
+    }
+    const content = fs.readFileSync(htmlPath, 'utf8');
+    cachedUiHtml = { path: htmlPath, mtimeMs, content };
+    return content;
+  } catch {
+    return fs.readFileSync(htmlPath, 'utf8');
+  }
 }
 
 const DATA_DIR = resolveDataDir(process.argv.slice(2));
 const configStore = new ConfigStore(DATA_DIR);
 const jobStore = new JobStore(DATA_DIR);
+
+/** 三个任务工具共享软等待和精简启动契约，临时会话仅适用于新任务。 */
+const runtimeProperties = {
+  slim_runtime: { type: 'boolean', description: '精简启动，屏蔽桌面端 MCP、插件与记忆，默认开启，不兼容时自动回退' },
+  sync_wait_sec: {
+    type: 'number', minimum: 0, maximum: 150,
+    description: '同步等待上限秒数，默认 90，传 0 立即返回。超时后任务继续在后台运行。',
+  },
+};
+const ephemeralProperty = { type: 'boolean', description: '启用临时会话，默认关闭。启用后无法通过 codex_resume 续聊。' };
 
 /**
  * 定义全部暴露给 Antigravity 模型与 MCP App 的工具清单
@@ -131,8 +162,8 @@ const TOOLS = [
         model: { type: 'string', description: '可选：覆盖默认 GPT 模型名称，留空则继承本地配置' },
         reasoning_effort: {
           type: 'string',
-          enum: ['low', 'medium', 'high'],
-          description: '可选：动态指定推理强度（简单改动用 low/medium，复杂排障用 high）',
+          enum: [...ALLOWED_REASONING_EFFORTS],
+          description: '可选：动态指定推理强度（简单改动用 low/medium，复杂排障用 high/xhigh/max/ultra）',
         },
         sandbox: {
           type: 'string',
@@ -140,11 +171,30 @@ const TOOLS = [
           description: '沙箱权限级别：read-only（只读）或 workspace-write（允许修改工作区）',
         },
         worktree: { type: 'boolean', description: '是否在独立 Git worktree 中执行任务' },
+        ...runtimeProperties,
+        ephemeral: ephemeralProperty,
         background: {
           type: 'boolean',
           description: '是否后台异步执行（true 时立即返回 job_id，通过 codex_job_status 轮询）',
         },
         timeout_sec: { type: 'number', description: '超时秒数（30-1800）' },
+        idle_timeout_sec: {
+          type: 'number',
+          description: '可选：静默卡死检测秒数（默认继承配置 90，传 0 可关闭；超时默认软告警并提前唤醒 waitForJob）',
+        },
+        auto_cancel_on_stall: {
+          type: 'boolean',
+          description: '可选：静默超时时是否自动终止子进程（默认 false，仅软告警不杀进程）',
+        },
+        output_schema: {
+          type: 'object',
+          description: '可选：自定义 JSON Schema 对象，约束 Codex 输出可机读的结构化结果（优先级高于 schema_preset）',
+        },
+        schema_preset: {
+          type: 'string',
+          enum: listSchemaPresetNames(),
+          description: '可选：引用内置结构化输出契约（code-change / review-findings / research-brief）',
+        },
         skip_git_repo_check: { type: 'boolean', description: '允许在非 Git 仓库目录中运行' },
         skills: {
           type: 'array',
@@ -200,10 +250,19 @@ const TOOLS = [
         cwd: { type: 'string', description: '目标工作区根目录绝对路径' },
         thread_id: { type: 'string', description: '要继续的 Codex 会话 thread_id' },
         use_last: { type: 'boolean', description: '若未指定 thread_id，是否继续最近一次会话' },
+        ...runtimeProperties,
         model: { type: 'string', description: '可选：覆盖模型名称' },
-        reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high'] },
+        reasoning_effort: { type: 'string', enum: [...ALLOWED_REASONING_EFFORTS] },
         background: { type: 'boolean', description: '是否后台异步执行' },
         timeout_sec: { type: 'number', description: '超时秒数（30-1800）' },
+        idle_timeout_sec: {
+          type: 'number',
+          description: '可选：静默卡死检测秒数（默认继承配置 90，传 0 可关闭）',
+        },
+        auto_cancel_on_stall: {
+          type: 'boolean',
+          description: '可选：静默超时时是否自动终止子进程（默认 false）',
+        },
         rules: {
           type: 'array',
           items: { type: 'string' },
@@ -237,10 +296,29 @@ const TOOLS = [
         commit_sha: { type: 'string', description: '当 mode=commit 时指定提交哈希' },
         preset_id: { type: 'string', description: '可选：引用插件配置中的审查预设 ID（如 adversarial-review）' },
         prompt: { type: 'string', description: '可选：自定义审查重点或对抗性审查指令' },
+        ...runtimeProperties,
+        ephemeral: ephemeralProperty,
         model: { type: 'string', description: '可选：覆盖模型名称' },
-        reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high'] },
+        reasoning_effort: { type: 'string', enum: [...ALLOWED_REASONING_EFFORTS] },
         background: { type: 'boolean', description: '是否后台异步执行' },
         timeout_sec: { type: 'number', description: '超时秒数（30-1800）' },
+        idle_timeout_sec: {
+          type: 'number',
+          description: '可选：静默卡死检测秒数（默认继承配置 90，传 0 可关闭）',
+        },
+        auto_cancel_on_stall: {
+          type: 'boolean',
+          description: '可选：静默超时时是否自动终止子进程（默认 false）',
+        },
+        output_schema: {
+          type: 'object',
+          description: '可选：自定义 JSON Schema 对象，约束审查输出结构（优先级高于 schema_preset）',
+        },
+        schema_preset: {
+          type: 'string',
+          enum: listSchemaPresetNames(),
+          description: '可选：引用内置结构化输出契约（code-change / review-findings / research-brief）',
+        },
         skills: {
           type: 'array',
           items: { type: 'string' },
@@ -322,10 +400,21 @@ const TOOLS = [
   {
     name: 'app_get_dashboard_state',
     title: '拉取指挥台状态（仅 UI）',
-    description: '供 MCP App 前端拉取当前配置、预设列表与全部任务状态。',
+    description: '供 MCP App 前端拉取当前配置、预设列表与任务状态（支持按会话过滤与摘要瘦身）。',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        conversation_id: { type: 'string', description: '可选：仅返回该对话及 bound_job_ids 内的任务' },
+        bound_job_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：侧边栏已绑定的任务 ID 列表',
+        },
+        selected_job_id: { type: 'string', description: '可选：当前选中的任务 ID（摘要模式下仅对该任务返回完整详情）' },
+        summary_only: { type: 'boolean', description: '可选：对非选中任务裁剪大文本与时间线以减小 IPC 载荷' },
+        include_skills: { type: 'boolean', description: '可选：是否附带本机可用技能列表（默认 true）' },
+        include_profile: { type: 'boolean', description: '可选：是否附带 codexProfile（默认 true）' },
+      },
     },
     _meta: {
       ui: { visibility: ['app'] },
@@ -400,8 +489,26 @@ function formatJobTextSummary(job, options = {}) {
     `状态: ${job.status}（耗时 ${job.elapsedSec ?? 0} 秒）`,
     `模式: ${job.kind} | 沙箱: ${job.sandbox}${job.worktree ? ' | Worktree 隔离' : ''}`,
     `工作目录: ${job.cwd}`,
+    `运行时: ${job.slimRuntime ? '精简模式' : job.slimFallback ? '标准模式（精简启动已回退）' : '标准模式'} | ${job.ephemeral ? '临时会话（不可续聊）' : '持久会话'}`,
   ];
+  if (job.handoffToBackground) lines.push('本次同步等待已结束，任务已转入后台。');
+  if (job.status === 'running') {
+    const latest = job.events?.at(-1);
+    if (latest) lines.push(`最新进度: ${latest.title}${latest.detail ? ' — ' + latest.detail : ''}`);
+    lines.push(`请调用 codex_job_status(job_id: "${job.id}") 查看后续结果。`);
+  }
   if (job.threadId) lines.push(`Thread ID: ${job.threadId}`);
+  if (job.stalled && job.status === 'running') {
+    const lastEvent = [...(job.events || [])]
+      .reverse()
+      .find((ev) => ev && ev.type !== 'stall');
+    const lastEvtText = lastEvent
+      ? `${lastEvent.title}${lastEvent.detail ? ` (${lastEvent.detail})` : ''}`
+      : '暂无前置活动记录';
+    lines.push(
+      `⚠️ 停滞告警: 任务已连续 ${job.idleSec ?? 0} 秒无新输出（累计触发 ${job.stallCount || 1} 次），最近活动：${lastEvtText}。请判断是继续调用 codex_job_status 等待，还是调用 codex_job_cancel 终止。`,
+    );
+  }
   if (job.skills?.length) {
     lines.push(`挂载技能: ${job.skills.join(', ')}`);
   }
@@ -438,16 +545,32 @@ function formatJobTextSummary(job, options = {}) {
   if (job.gitDiffStat) {
     lines.push('', '--- Git Diff 统计 ---', job.gitDiffStat);
   }
+  if (job.noChangesWarning) {
+    lines.push(
+      job.ephemeral
+        ? '⚠️ 空改动警告: 未检测到工作区文件改动，临时会话需要新建任务返工。'
+        : '⚠️ 空改动警告: 本次 workspace-write 写码任务正常退出但未检测到工作区文件改动。若 Codex 仅给出了文字建议，请立即用上述 threadId 调用 codex_resume 要求直接落盘修改。',
+    );
+  }
+  if (job.structuredResult) {
+    lines.push(
+      '',
+      `--- 结构化契约结果 (${job.schemaPreset || 'custom'}) ---`,
+      JSON.stringify(job.structuredResult, null, 2),
+    );
+  } else if (job.schemaError) {
+    lines.push(`⚠️ 结构化输出解析警告 (${job.schemaPreset || 'custom'}): ${job.schemaError}`);
+  }
   if (job.error) lines.push(`错误信息: ${job.error}`);
   if (job.lastMessage) {
-    lines.push('', '--- Codex 最终回复 ---', job.lastMessage);
+    lines.push('', job.status === 'running' ? '--- Codex 最近回复 ---' : '--- Codex 最终回复 ---', job.lastMessage);
   }
-  // 后台异步启动时给主模型返回明确的下一步提示，防止长对话或返工阶段漏调 open_codex_console
+  // 后台异步启动时给出温和监控提示：首次按需打开面板，已打开时指挥台会自动追踪本对话新任务
   if (options.includeConsoleHint && job.status === 'running') {
     const convHint = job.conversationId || '<当前对话ID>';
     lines.push(
       '',
-      `下一步同步监控：请立刻调用 open_codex_console(focusTab: "monitor", jobId: "${job.id}", cwd: "${job.cwd}", conversation_id: "${convHint}") 刷新右侧边栏监控。`,
+      `监控提示：如本对话尚未打开右侧指挥台，可调用 open_codex_console(focusTab: "monitor", jobId: "${job.id}", cwd: "${job.cwd}", conversation_id: "${convHint}")；若面板已打开，指挥台会自动追踪本对话新任务，后续返工无需重复调用。`,
     );
   }
   return lines.join('\n');
@@ -469,6 +592,44 @@ function toolResult(text, structuredContent, isError = false) {
 }
 
 /**
+ * 统一启动后台任务，只在调用方要求时等待终态，软超时或停滞均保留运行中的进程。
+ * @param {object} options 各工具已校验的执行参数
+ * @param {object} args 本次工具调用的覆盖参数
+ * @param {object} cfg 插件配置快照
+ * @returns {Promise<object>} 含任务快照和进度摘要的 MCP 响应
+ */
+async function dispatchTask(options, args, cfg) {
+  const syncWaitSec = args.background === true ? 0 : clampSyncWait(args.sync_wait_sec, cfg.defaultSyncWaitSec);
+  let job = await executeCodexTask({
+    ...options,
+    background: true,
+    slimRuntime: typeof args.slim_runtime === 'boolean' ? args.slim_runtime : cfg.slimRuntime,
+    ephemeral: options.kind !== 'resume' &&
+      (typeof args.ephemeral === 'boolean' ? args.ephemeral : cfg.ephemeral),
+  }, jobStore);
+  if (syncWaitSec > 0) {
+    job = await jobStore.waitForJob(job.id, syncWaitSec);
+    // 同步响应已经展示了终态或本轮停滞，普通等待超时仍需保留后续通知。
+    if (job.status !== 'running' || job.stalled) {
+      job = jobStore.ackJobNotifications(job.id) || job;
+    }
+    if (job.status === 'running') {
+      // 只记录交接，不取消进程，也不改变任务的硬超时或静默检测。
+      job = jobStore.updateRuntimeFlags(job.id, { handoffToBackground: true });
+    }
+  }
+  // 保留指挥台依赖的 job 字段，同时让调用方直接读取后续查询所需的信息。
+  return toolResult(
+    formatJobTextSummary(job, { includeConsoleHint: job.status === 'running' }),
+    {
+      job, job_id: job.id, status: job.status, elapsedSec: job.elapsedSec,
+      handoffToBackground: job.handoffToBackground, latestEvent: job.events.at(-1),
+    },
+    job.status === 'failed',
+  );
+}
+
+/**
  * 根据显式调用参数推断当前项目目录；全局空参数打开时不把历史任务目录伪造为当前项目
  * @param {{ cwd?: string, jobId?: string }} args 工具调用参数
  * @param {object[]} jobs 任务列表
@@ -485,17 +646,82 @@ function inferActiveProjectCwd(args, jobs) {
   return '';
 }
 
+/** 技能列表短周期内存缓存（60 秒），避免高频轮询反复扫盘 */
+const SKILLS_CACHE_TTL_MS = 60 * 1000;
+const dashboardSkillsCache = new Map();
+
 /**
- * 构建返回给前端的轻量可用技能列表
+ * 构建返回给前端的轻量可用技能列表（带 60 秒按目录缓存）
  * @param {string} cwd 当前项目目录（可选）
  * @returns {Array<{ name: string, description: string, scope: string }>} 轻量技能清单
  */
 function getDashboardSkills(cwd = '') {
-  return listAvailableSkills(cwd).map((s) => ({
+  const cacheKey = String(cwd || '').trim().toLowerCase();
+  const cached = dashboardSkillsCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.items;
+  }
+  const items = listAvailableSkills(cwd, null, { includeSubFiles: false }).map((s) => ({
     name: s.name,
     description: s.description,
     scope: s.scope,
   }));
+  dashboardSkillsCache.set(cacheKey, {
+    expiresAt: Date.now() + SKILLS_CACHE_TTL_MS,
+    items,
+  });
+  return items;
+}
+
+/**
+ * 裁剪非选中任务的重字段（时间线、长提示词、大段汇报与 Diff），用于轻量轮询降低 IPC 序列化压力
+ * @param {object} job 完整任务快照
+ * @returns {object} 列表展示用的轻量任务摘要
+ */
+function summarizeJobForList(job) {
+  return {
+    id: job.id,
+    kind: job.kind,
+    source: job.source,
+    status: job.status,
+    prompt: String(job.prompt || '').slice(0, 240),
+    cwd: job.cwd,
+    conversationId: job.conversationId || '',
+    conversationTitle: job.conversationTitle || '',
+    projectName: job.projectName || '',
+    presetId: job.presetId || '',
+    model: job.model || '',
+    sandbox: job.sandbox || '',
+    worktree: Boolean(job.worktree),
+    skills: Array.isArray(job.skills) ? job.skills : [],
+    rulesMeta: null,
+    checkpoint: job.checkpoint ? { isGitRepo: Boolean(job.checkpoint.isGitRepo) } : null,
+    rolledBack: Boolean(job.rolledBack),
+    rolledBackAt: job.rolledBackAt || '',
+    threadId: job.threadId || '',
+    elapsedSec: job.elapsedSec ?? 0,
+    idleSec: job.idleSec ?? 0,
+    idleTimeoutSec: job.idleTimeoutSec ?? 90,
+    lastEventAt: job.lastEventAt || '',
+    updatedAt: job.updatedAt || '',
+    stalled: Boolean(job.stalled),
+    stallCount: job.stallCount || 0,
+    slimRuntime: Boolean(job.slimRuntime),
+    slimFallback: Boolean(job.slimFallback),
+    ephemeral: Boolean(job.ephemeral),
+    handoffToBackground: Boolean(job.handoffToBackground),
+    schemaPreset: job.schemaPreset || '',
+    structuredResult: null,
+    schemaError: '',
+    noChangesWarning: Boolean(job.noChangesWarning),
+    lastMessage: '',
+    error: '',
+    changedFiles: Array.isArray(job.changedFiles) ? job.changedFiles : [],
+    gitDiffStat: '',
+    commandsRun: [],
+    events: [],
+    isSummary: true,
+  };
 }
 
 /**
@@ -524,23 +750,35 @@ async function handleToolCall(name, args = {}) {
         const runningCount = jobs.filter((j) => j.status === 'running').length;
         const activeProjectCwd = inferActiveProjectCwd(args, jobs);
         const availableSkills = getDashboardSkills(activeProjectCwd || config.defaultCwd || '');
-        const targetJob = args.jobId ? jobs.find((j) => j.id === args.jobId) : null;
+        const explicitJobId = String(args.jobId || '').trim();
+        const targetJob = explicitJobId ? jobs.find((j) => j.id === explicitJobId) : null;
         const activeConversationId = explicitConvId || targetJob?.conversationId || '';
         const activeConversationTitle = explicitConvTitle || targetJob?.conversationTitle || '';
-        // 当已明确当前对话时，仅按本对话子集决定默认聚焦标签与选中任务，避免被其他对话干扰
+        // 当已明确当前对话时，仅按本对话子集决定默认聚焦标签、选中任务与返回列表，杜绝跨对话泄露
         const scopedJobs = activeConversationId
           ? jobs.filter((j) => (j.conversationId || '') === activeConversationId)
           : jobs;
         const scopedRunningCount = scopedJobs.filter((j) => j.status === 'running').length;
+        // 空参打开时不回退选中其他对话的任务，也不因其他对话在运行而强行切到监工页
+        const selectedJobId = explicitJobId || (activeConversationId ? scopedJobs[0]?.id || '' : '');
+        const returnedJobs = activeConversationId ? scopedJobs : jobs;
+        // 仅当队列超过 8 条时对非选中任务做摘要瘦身；小队列直接返回完整详情，避免监工页切换任务二次请求
+        const lightJobs =
+          returnedJobs.length > 8
+            ? returnedJobs.map((j) => (j.id === selectedJobId ? j : summarizeJobForList(j)))
+            : returnedJobs;
         const payload = {
-          focusTab: args.focusTab || (scopedRunningCount > 0 ? 'monitor' : 'dispatch'),
-          selectedJobId: args.jobId || scopedJobs[0]?.id || '',
+          focusTab:
+            args.focusTab ||
+            (activeConversationId && scopedRunningCount > 0 ? 'monitor' : 'dispatch'),
+          selectedJobId,
+          explicitJobSelection: Boolean(explicitJobId),
           activeProjectCwd,
           activeConversationId,
           activeConversationTitle,
           availableSkills,
           config,
-          jobs,
+          jobs: lightJobs,
           codexProfile,
         };
         return toolResult(
@@ -561,6 +799,13 @@ async function handleToolCall(name, args = {}) {
         const cfg = configStore.getConfig();
         const preset = configStore.getPreset(args.preset_id);
         const targetCwd = args.cwd || cfg.defaultCwd;
+        const effectiveSchemaPreset =
+          args.schema_preset !== undefined ? args.schema_preset : preset?.schemaPreset || '';
+        // 提前校验输出契约参数，非法预设名直接返回可读错误
+        resolveOutputSchema({
+          outputSchema: args.output_schema,
+          schemaPreset: effectiveSchemaPreset,
+        });
         const skillRes = resolveSkillsPromptBlock(args.skills, targetCwd);
         const injectRules =
           args.inject_rules !== undefined ? Boolean(args.inject_rules) : cfg.autoInjectRules;
@@ -575,7 +820,7 @@ async function handleToolCall(name, args = {}) {
         const rawPrompt = String(args.prompt || '');
         const prefixedPrompt = preset?.promptPrefix ? `${preset.promptPrefix}${rawPrompt}` : rawPrompt;
         const finalPrompt = `${skillRes.promptBlock}${ruleRes.promptBlock}${prefixedPrompt}`;
-        const job = await executeCodexTask(
+        return await dispatchTask(
           {
             kind: 'exec',
             source: args.source || 'model',
@@ -586,7 +831,10 @@ async function handleToolCall(name, args = {}) {
             projectName: String(args.project_name || '').trim(),
             presetId: preset?.id || '',
             model: args.model !== undefined ? args.model : preset?.model || cfg.defaultModel,
-            reasoningEffort: args.reasoning_effort || '',
+            reasoningEffort:
+              args.reasoning_effort !== undefined
+                ? args.reasoning_effort
+                : preset?.reasoningEffort || cfg.defaultReasoningEffort,
             sandbox: args.sandbox || preset?.sandbox || cfg.defaultSandbox,
             worktree:
               args.worktree !== undefined
@@ -600,18 +848,23 @@ async function handleToolCall(name, args = {}) {
             enableGeminiFallback: injectRules,
             addDirs: Array.isArray(args.add_dirs) ? args.add_dirs : [],
             timeoutSec: args.timeout_sec || preset?.timeoutSec || cfg.defaultTimeoutSec,
-            background: Boolean(args.background),
+            idleTimeoutSec:
+              args.idle_timeout_sec !== undefined
+                ? args.idle_timeout_sec
+                : cfg.defaultIdleTimeoutSec,
+            autoCancelOnStall:
+              args.auto_cancel_on_stall !== undefined
+                ? Boolean(args.auto_cancel_on_stall)
+                : Boolean(cfg.autoCancelOnStall),
+            outputSchema: args.output_schema || null,
+            schemaPreset: effectiveSchemaPreset,
             skipGitRepoCheck:
               args.skip_git_repo_check !== undefined
                 ? Boolean(args.skip_git_repo_check)
                 : cfg.skipGitRepoCheck,
           },
-          jobStore,
-        );
-        return toolResult(
-          formatJobTextSummary(job, { includeConsoleHint: Boolean(args.background) }),
-          { job },
-          job.status === 'failed',
+          args,
+          cfg,
         );
       }
 
@@ -642,7 +895,7 @@ async function handleToolCall(name, args = {}) {
             })
           : { promptBlock: '', meta: null };
         const finalResumePrompt = `${ruleRes.promptBlock}${String(args.prompt || '')}`;
-        const job = await executeCodexTask(
+        return await dispatchTask(
           {
             kind: 'resume',
             source: args.source || 'model',
@@ -654,19 +907,25 @@ async function handleToolCall(name, args = {}) {
             threadId: args.thread_id || '',
             useLast: Boolean(args.use_last),
             model: args.model !== undefined ? args.model : cfg.defaultModel,
-            reasoningEffort: args.reasoning_effort || '',
+            reasoningEffort:
+              args.reasoning_effort !== undefined
+                ? args.reasoning_effort
+                : cfg.defaultReasoningEffort,
             sandbox: 'workspace-write',
             rulesMeta: ruleRes.meta,
             enableGeminiFallback: false,
             timeoutSec: args.timeout_sec || cfg.defaultTimeoutSec,
-            background: Boolean(args.background),
+            idleTimeoutSec:
+              args.idle_timeout_sec !== undefined
+                ? args.idle_timeout_sec
+                : cfg.defaultIdleTimeoutSec,
+            autoCancelOnStall:
+              args.auto_cancel_on_stall !== undefined
+                ? Boolean(args.auto_cancel_on_stall)
+                : Boolean(cfg.autoCancelOnStall),
           },
-          jobStore,
-        );
-        return toolResult(
-          formatJobTextSummary(job, { includeConsoleHint: Boolean(args.background) }),
-          { job },
-          job.status === 'failed',
+          args,
+          cfg,
         );
       }
 
@@ -674,6 +933,12 @@ async function handleToolCall(name, args = {}) {
         const cfg = configStore.getConfig();
         const preset = configStore.getPreset(args.preset_id);
         const targetCwd = args.cwd || cfg.defaultCwd;
+        const effectiveSchemaPreset =
+          args.schema_preset !== undefined ? args.schema_preset : preset?.schemaPreset || '';
+        resolveOutputSchema({
+          outputSchema: args.output_schema,
+          schemaPreset: effectiveSchemaPreset,
+        });
         const skillRes = resolveSkillsPromptBlock(args.skills, targetCwd);
         const injectRules =
           args.inject_rules !== undefined ? Boolean(args.inject_rules) : cfg.autoInjectRules;
@@ -692,7 +957,7 @@ async function handleToolCall(name, args = {}) {
             ? `${presetPrefix}\n\n补充重点：\n${userPrompt}`
             : presetPrefix || userPrompt;
         const finalPrompt = `${skillRes.promptBlock}${ruleRes.promptBlock}${baseReviewPrompt}`.trim();
-        const job = await executeCodexTask(
+        return await dispatchTask(
           {
             kind: 'review',
             source: args.source || 'model',
@@ -703,7 +968,10 @@ async function handleToolCall(name, args = {}) {
             projectName: String(args.project_name || '').trim(),
             presetId: preset?.id || '',
             model: args.model !== undefined ? args.model : preset?.model || cfg.defaultModel,
-            reasoningEffort: args.reasoning_effort || '',
+            reasoningEffort:
+              args.reasoning_effort !== undefined
+                ? args.reasoning_effort
+                : preset?.reasoningEffort || cfg.defaultReasoningEffort,
             sandbox: 'read-only',
             skills: skillRes.resolvedNames,
             missingSkills: skillRes.missingNames,
@@ -713,14 +981,19 @@ async function handleToolCall(name, args = {}) {
             baseBranch: args.base_branch || '',
             commitSha: args.commit_sha || '',
             timeoutSec: args.timeout_sec || preset?.timeoutSec || cfg.defaultTimeoutSec,
-            background: Boolean(args.background),
+            idleTimeoutSec:
+              args.idle_timeout_sec !== undefined
+                ? args.idle_timeout_sec
+                : cfg.defaultIdleTimeoutSec,
+            autoCancelOnStall:
+              args.auto_cancel_on_stall !== undefined
+                ? Boolean(args.auto_cancel_on_stall)
+                : Boolean(cfg.autoCancelOnStall),
+            outputSchema: args.output_schema || null,
+            schemaPreset: effectiveSchemaPreset,
           },
-          jobStore,
-        );
-        return toolResult(
-          formatJobTextSummary(job, { includeConsoleHint: Boolean(args.background) }),
-          { job },
-          job.status === 'failed',
+          args,
+          cfg,
         );
       }
 
@@ -733,7 +1006,9 @@ async function handleToolCall(name, args = {}) {
           if (!job) {
             return toolResult(`未找到任务 ${args.job_id}`, { error: 'NOT_FOUND' }, true);
           }
-          return toolResult(formatJobTextSummary(job), { job });
+          // 仅单任务详情读取会消警，列表与指挥台自动刷新不得吞掉通知。
+          const acknowledged = jobStore.ackJobNotifications(args.job_id);
+          return toolResult(formatJobTextSummary(acknowledged), { job: acknowledged });
         }
         const jobs = jobStore.listJobs(50);
         const text =
@@ -765,13 +1040,39 @@ async function handleToolCall(name, args = {}) {
 
       case 'app_get_dashboard_state': {
         const config = configStore.getConfig();
-        const jobs = jobStore.listJobs(50);
+        let jobs = jobStore.listJobs(50);
+
+        const convId = String(args.conversation_id || '').trim();
+        const boundIds = new Set(
+          Array.isArray(args.bound_job_ids)
+            ? args.bound_job_ids.map((id) => String(id || '').trim()).filter(Boolean)
+            : [],
+        );
+        if (convId || boundIds.size > 0) {
+          jobs = jobs.filter((j) => {
+            const jobConv = String(j.conversationId || '').trim();
+            const matchConv = Boolean(convId) && jobConv === convId;
+            // bound_job_ids 仅允许放行未归属任务或同对话任务，严禁穿透返回已归属其他对话的任务
+            const matchBound = boundIds.has(j.id) && (!jobConv || (Boolean(convId) && jobConv === convId));
+            return matchConv || matchBound;
+          });
+        }
+
+        if (args.summary_only === true && jobs.length > 0) {
+          const requestedId = String(args.selected_job_id || '').trim();
+          const detailId =
+            requestedId && jobs.some((j) => j.id === requestedId) ? requestedId : jobs[0].id;
+          jobs = jobs.map((j) => (j.id === detailId ? j : summarizeJobForList(j)));
+        }
+
+        const includeSkills = args.include_skills !== false;
+        const includeProfile = args.include_profile !== false;
         const state = {
           config,
           jobs,
           activeProjectCwd: '',
-          availableSkills: getDashboardSkills(config.defaultCwd || ''),
-          codexProfile: readCodexProfile(),
+          ...(includeSkills ? { availableSkills: getDashboardSkills(config.defaultCwd || '') } : {}),
+          ...(includeProfile ? { codexProfile: readCodexProfile() } : {}),
           serverTime: new Date().toISOString(),
         };
         return toolResult('ok', state);
@@ -783,16 +1084,32 @@ async function handleToolCall(name, args = {}) {
       }
 
       case 'app_delete_job': {
+        const convId = String(args.conversation_id || '').trim();
+        const boundIds = new Set(
+          Array.isArray(args.job_ids)
+            ? args.job_ids.map((id) => String(id || '').trim()).filter(Boolean)
+            : [],
+        );
         const res = jobStore.deleteJob(args.job_id, {
           cwd: args.cwd || '',
           cwds: Array.isArray(args.cwds) ? args.cwds : [],
           projectName: args.project_name || '',
-          conversationId: args.conversation_id || '',
-          jobIds: Array.isArray(args.job_ids) ? args.job_ids : [],
+          conversationId: convId,
+          jobIds: Array.from(boundIds),
         });
+        let remainingJobs = jobStore.listJobs(50);
+        if (convId || boundIds.size > 0) {
+          remainingJobs = remainingJobs.filter((j) => {
+            const jobConv = String(j.conversationId || '').trim();
+            return (
+              (Boolean(convId) && jobConv === convId) ||
+              (boundIds.has(j.id) && (!jobConv || (Boolean(convId) && jobConv === convId)))
+            );
+          });
+        }
         return toolResult(`已清理 ${res.deletedCount} 条历史任务`, {
           ...res,
-          jobs: jobStore.listJobs(50),
+          jobs: remainingJobs,
         });
       }
 
@@ -848,7 +1165,7 @@ async function handleJsonRpcMessage(msg) {
             },
             serverInfo: {
               name: 'codex-bridge',
-              version: '0.1.0',
+              version: '0.2.0',
             },
           },
         });
