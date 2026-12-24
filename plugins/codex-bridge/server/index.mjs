@@ -724,23 +724,6 @@ async function dispatchTask(options, args, cfg) {
   );
 }
 
-/**
- * 根据显式调用参数推断当前项目目录；全局空参数打开时不把历史任务目录伪造为当前项目
- * @param {{ cwd?: string, jobId?: string }} args 工具调用参数
- * @param {object[]} jobs 任务列表
- * @returns {string} 推断出的当前项目绝对路径（无显式上下文时为空字符串）
- */
-function inferActiveProjectCwd(args, jobs) {
-  if (args?.cwd && String(args.cwd).trim()) {
-    return String(args.cwd).trim();
-  }
-  if (args?.jobId) {
-    const matched = jobs.find((j) => j.id === args.jobId);
-    if (matched?.cwd) return matched.cwd;
-  }
-  return '';
-}
-
 /** 技能列表短周期内存缓存（60 秒），避免高频轮询反复扫盘 */
 const SKILLS_CACHE_TTL_MS = 60 * 1000;
 const dashboardSkillsCache = new Map();
@@ -851,7 +834,7 @@ function buildPaneScopeMeta(allJobs, activeConvId) {
 }
 
 /**
- * 裁剪非选中任务的重字段（时间线、长提示词、大段汇报与 Diff），用于轻量轮询降低 IPC 序列化压力
+ * 裁剪非选中任务的重字段（时间线、长提示词、大段汇报与 Diff），保留父任务定位与实时纠偏能力，降低轮询开销
  * @param {object} job 完整任务快照
  * @returns {object} 列表展示用的轻量任务摘要
  */
@@ -881,6 +864,8 @@ function summarizeJobForList(job) {
     engine: job.engine,
     engineFallback: job.engineFallback,
     parentThreadId: job.parentThreadId,
+    parentJobId: job.parentJobId,
+    canSteer: job.canSteer,
     turnId: job.turnId,
     elapsedSec: job.elapsedSec ?? 0,
     idleSec: job.idleSec ?? 0,
@@ -944,7 +929,7 @@ async function batchJobStatus({ groupId, jobIds }, args) {
 }
 
 /**
- * 执行具体 MCP 工具调用并分发到后端模块
+ * 校验 MCP 工具参数和对话范围，并将调用分发到对应的后端模块
  * @param {string} name 工具名
  * @param {object} args 调用参数
  * @returns {Promise<object>} MCP CallToolResult
@@ -958,40 +943,37 @@ async function handleToolCall(name, args = {}) {
         const codexProfile = readCodexProfile();
         const explicitConvId = String(args.conversation_id || '').trim();
         const explicitConvTitle = String(args.conversation_title || '').trim();
-        // 若调用方已明确当前对话与目标任务，且该任务创建时漏传 conversationId，则自动补绑避免刷新后丢失归属
-        if (args.jobId && explicitConvId) {
-          const matchedBefore = jobs.find((j) => j.id === args.jobId);
-          if (matchedBefore && !String(matchedBefore.conversationId || '').trim()) {
-            jobStore.bindJobConversation(args.jobId, explicitConvId, explicitConvTitle);
-            jobs = jobStore.listJobs(50);
-          }
+        const requestedId = String(args.jobId || '').trim();
+        const requestedJob = jobs.find((job) => job.id === requestedId);
+        const owner = String(requestedJob?.conversationId || '').trim();
+        // 先检查归属，避免其他对话的任务参与目录、技能和标题推断。
+        if (requestedJob && explicitConvId && !owner) {
+          jobStore.bindJobConversation(requestedId, explicitConvId, explicitConvTitle);
+          jobs = jobStore.listJobs(50);
         }
-        const runningCount = jobs.filter((j) => j.status === 'running').length;
-        const activeProjectCwd = inferActiveProjectCwd(args, jobs);
-        const availableSkills = getDashboardSkills(activeProjectCwd || config.defaultCwd || '');
-        const explicitJobId = String(args.jobId || '').trim();
-        const targetJob = explicitJobId ? jobs.find((j) => j.id === explicitJobId) : null;
-        const activeConversationId = explicitConvId || targetJob?.conversationId || '';
-        const activeConversationTitle = explicitConvTitle || targetJob?.conversationTitle || '';
-        // 当已明确当前对话时，仅按本对话子集决定默认聚焦标签、选中任务与返回列表，杜绝跨对话泄露
+        const activeConversationId = explicitConvId || owner;
         const scopedJobs = activeConversationId
-          ? jobs.filter((j) => (j.conversationId || '') === activeConversationId)
+          ? jobs.filter((job) => String(job.conversationId || '').trim() === activeConversationId)
           : jobs;
+        const targetJob = scopedJobs.find((job) => job.id === requestedId);
+        // 全局空参打开时不把历史任务当作当前项目，限定对话后才回退到该对话的最新任务。
+        const selectedJob = targetJob || (activeConversationId ? scopedJobs[0] : null);
+        const selectedJobId = selectedJob?.id || '';
+        const activeProjectCwd = String(args.cwd || '').trim() || selectedJob?.cwd || '';
+        const availableSkills = getDashboardSkills(activeProjectCwd || config.defaultCwd || '');
+        const activeConversationTitle = explicitConvTitle || selectedJob?.conversationTitle || '';
         const scopedRunningCount = scopedJobs.filter((j) => j.status === 'running').length;
-        // 空参打开时不回退选中其他对话的任务，也不因其他对话在运行而强行切到监工页
-        const selectedJobId = explicitJobId || (activeConversationId ? scopedJobs[0]?.id || '' : '');
-        const returnedJobs = activeConversationId ? scopedJobs : jobs;
         // 仅当队列超过 8 条时对非选中任务做摘要瘦身；小队列直接返回完整详情，避免监工页切换任务二次请求
         const lightJobs =
-          returnedJobs.length > 8
-            ? returnedJobs.map((j) => (j.id === selectedJobId ? j : summarizeJobForList(j)))
-            : returnedJobs;
+          scopedJobs.length > 8
+            ? scopedJobs.map((j) => (j.id === selectedJobId ? j : summarizeJobForList(j)))
+            : scopedJobs;
         const payload = {
           focusTab:
             args.focusTab ||
             (activeConversationId && scopedRunningCount > 0 ? 'monitor' : 'dispatch'),
           selectedJobId,
-          explicitJobSelection: Boolean(explicitJobId),
+          explicitJobSelection: Boolean(targetJob),
           activeProjectCwd,
           activeConversationId,
           activeConversationTitle,
@@ -1002,7 +984,7 @@ async function handleToolCall(name, args = {}) {
           codexProfile,
         };
         return toolResult(
-          `Codex 指挥台已就绪：当前默认模型 ${config.defaultModel || codexProfile.defaultModel || '未配置'}，登录账号 ${codexProfile.account.email || codexProfile.account.name || '未登录'}，运行中任务 ${runningCount} 个。`,
+          `Codex 指挥台已就绪：当前默认模型 ${config.defaultModel || codexProfile.defaultModel || '未配置'}，登录账号 ${codexProfile.account.email || codexProfile.account.name || '未登录'}，运行中任务 ${scopedRunningCount} 个。`,
           payload,
         );
       }
@@ -1027,10 +1009,8 @@ async function handleToolCall(name, args = {}) {
         // 先校验原始指令，避免规则前缀掩盖空输入。分叉的真实目录必须在检查写锁之前确定。
         if (typeof args.prompt !== 'string' || !args.prompt.trim()) throw new Error('prompt 不能为空');
         const parent = name === 'codex_fork' ? resolveForkParent(args, jobStore) : null;
-        // 分叉任务在调用方省略上下文时，自动继承父任务的对话归属、项目名与分组，避免侧栏掉单
-        const parentJob = parent
-          ? (args.job_id ? jobStore.getJob(args.job_id) : jobStore.findJobByThreadId(parent.parentThreadId))
-          : null;
+        // 继承和启动复用同一次来源校验，避免按未去空白的编号再次查找或选中同线程的其他任务。
+        const parentJob = parent?.parentJob;
         const targetCwd = args.cwd || parent?.cwd || cfg.defaultCwd;
         const effectiveSchemaPreset =
           args.schema_preset !== undefined ? args.schema_preset : preset?.schemaPreset || '';
@@ -1056,7 +1036,7 @@ async function handleToolCall(name, args = {}) {
         return await dispatchTask(
           {
             kind: parent ? 'fork' : 'exec',
-            parentThreadId: parent?.parentThreadId,
+            forkParent: parent,
             groupId: parentJob?.groupId || '',
             source: args.source || 'model',
             prompt: finalPrompt,
@@ -1070,7 +1050,8 @@ async function handleToolCall(name, args = {}) {
               args.reasoning_effort !== undefined
                 ? args.reasoning_effort
                 : preset?.reasoningEffort || cfg.defaultReasoningEffort,
-            sandbox: args.sandbox || preset?.sandbox || cfg.defaultSandbox,
+            // 只有显式指定沙箱才能覆盖父任务的只读限制。
+            sandbox: args.sandbox || parentJob?.sandbox || preset?.sandbox || cfg.defaultSandbox,
             worktree:
               args.worktree !== undefined
                 ? Boolean(args.worktree)
@@ -1348,15 +1329,13 @@ async function handleToolCall(name, args = {}) {
         const existingConv = String(existing.conversationId || '').trim();
         // 严格禁止劫持已归属其他对话的任务，保证侧栏隔离不可被绕过
         if (existingConv && existingConv !== convId) {
-          return toolResult(
-            `任务 ${jobId} 已归属其他对话（${existingConv}），拒绝跨对话认领`,
-            { error: 'CONVERSATION_ALREADY_BOUND', bound: false, ownerConversationId: existingConv },
-            true,
-          );
+          return toolResult('CONVERSATION_ALREADY_BOUND', { error: 'CONVERSATION_ALREADY_BOUND' }, true);
         }
-        const updated = existingConv === convId
-          ? existing
-          : jobStore.bindJobConversation(jobId, convId, convTitle);
+        // 重复认领只确认结果，不泄露提示词、路径或执行记录。
+        if (existingConv === convId) {
+          return toolResult('任务已绑定到当前会话', { bound: true, jobId });
+        }
+        const updated = jobStore.bindJobConversation(jobId, convId, convTitle);
         return toolResult(`已将任务 ${jobId} 绑定到当前会话`, { bound: true, job: updated });
       }
 
@@ -1367,19 +1346,26 @@ async function handleToolCall(name, args = {}) {
 
       case 'app_delete_job': {
         const convId = String(args.conversation_id || '').trim();
-        const boundIds = new Set(
-          Array.isArray(args.job_ids)
-            ? args.job_ids.map((id) => String(id || '').trim()).filter(Boolean)
-            : [],
-        );
+        const hasIds = Object.hasOwn(args, 'job_ids');
+        const unboundOnly = args.unbound_only === true;
+        // 类型错误或条件矛盾时必须在访问仓库前拒绝，避免错误参数退化为全量删除。
+        if ((Object.hasOwn(args, 'unbound_only') && typeof args.unbound_only !== 'boolean') ||
+            (hasIds && (!Array.isArray(args.job_ids) || args.job_ids.some((id) => typeof id !== 'string'))) ||
+            (unboundOnly && convId)) {
+          return toolResult('清理条件无效', { error: 'INVALID_ARGUMENT', deletedCount: 0 }, true);
+        }
+        const boundIds = new Set((args.job_ids || []).map((id) => id.trim()).filter(Boolean));
+        if (hasIds && !boundIds.size) return toolResult('已清理 0 条历史任务', { deletedCount: 0 });
         const res = jobStore.deleteJob(args.job_id, {
           cwd: args.cwd || '',
           cwds: Array.isArray(args.cwds) ? args.cwds : [],
           projectName: args.project_name || '',
           conversationId: convId,
-          jobIds: Array.from(boundIds),
-          unboundOnly: args.unbound_only === true,
+          jobIds: hasIds ? Array.from(boundIds) : undefined,
+          unboundOnly,
         });
+        // 未归属清理只报告计数，不把其他对话的任务列表带回侧栏。
+        if (unboundOnly) return toolResult(`已清理 ${res.deletedCount} 条历史任务`, res);
         let remainingJobs = jobStore.listJobs(50);
         if (convId || boundIds.size > 0) {
           remainingJobs = remainingJobs.filter((j) => {

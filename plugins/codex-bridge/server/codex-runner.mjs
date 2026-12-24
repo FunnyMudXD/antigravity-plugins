@@ -20,7 +20,7 @@ import {
 /** 复用并重新导出推理强度白名单，保证配置存储、工具契约与 CLI 参数构建使用单一真源 */
 export { ALLOWED_REASONING_EFFORTS };
 
-/** 从工具参数和任务仓库解析分叉来源，返回父线程编号和可继承的目录。 */
+/** 按去除首尾空白的任务或线程编号查询仓库，返回父任务快照、目录和分叉标识。 */
 export function resolveForkParent({ job_id, thread_id }, jobStore) {
   const jobId = String(job_id || '').trim();
   const threadId = String(thread_id || '').trim();
@@ -34,15 +34,19 @@ export function resolveForkParent({ job_id, thread_id }, jobStore) {
   }
   if (!parentThreadId) throw new Error('父任务尚未取得 threadId，无法分叉');
   validateSafeToken(parentThreadId, 'thread_id');
-  return { parentThreadId, cwd: parent?.cwd };
+  // 线程可对应多次续聊，只有按任务编号分叉才能确定唯一的父任务。
+  return { parentThreadId, parentJobId: jobId, parentJob: parent, cwd: parent?.cwd };
 }
 
-/** 根据派发参数和任务仓库启动分叉，强制使用原生分叉引擎，返回新任务快照。 */
+/** 使用派发参数中的已校验来源或从仓库解析父任务，启动原生分叉并返回新任务快照。 */
 export function forkCodexTask(options, jobStore) {
-  const parent = resolveForkParent({ job_id: options.jobId, thread_id: options.parentThreadId || options.threadId }, jobStore);
+  const parent = options.forkParent || resolveForkParent({
+    job_id: options.jobId, thread_id: options.parentThreadId || options.threadId,
+  }, jobStore);
   return executeCodexTask({
     ...options, kind: 'fork', engine: 'app-server', cwd: options.cwd || parent.cwd,
-    parentThreadId: parent.parentThreadId, threadId: '',
+    sandbox: options.sandbox || parent.parentJob?.sandbox,
+    parentJobId: parent.parentJobId, parentThreadId: parent.parentThreadId, threadId: '',
   }, jobStore);
 }
 
@@ -1090,7 +1094,7 @@ export function resolveEffectiveIdleTimeoutMs(idleTimeoutSec, overrideMs = null)
 
 /**
  * 启动 Codex 任务。审查指令通过标准输入传递时，在指令开头注明审查范围。
- * @param {object} options 执行选项
+ * @param {object} options 执行选项，按任务编号分叉时包含用于追溯的 parentJobId
  * @param {import('./job-store.mjs').JobStore} jobStore 任务存储实例
  * @returns {Promise<object>} 同步模式下返回完整任务快照；后台模式下立即返回初始任务快照
  */
@@ -1099,6 +1103,7 @@ export async function executeCodexTask(options, jobStore) {
     kind = 'exec',
     engine = 'auto',
     parentThreadId = '',
+    parentJobId = '',
     source = 'model',
     prompt = '',
     cwd: requestedCwd,
@@ -1274,6 +1279,7 @@ export async function executeCodexTask(options, jobStore) {
       engine: client ? 'app-server' : 'exec',
       engineFallback: Boolean(fallbackReason),
       parentThreadId,
+      parentJobId,
       slimRuntime: useSlim,
       slimFallback: client ? client.slimFallback : slimRuntime && !useSlim,
       ephemeral: useEphemeral,

@@ -10,6 +10,10 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  canSteerJob, computeDashboardSignature, createDraftStore, findParentJob,
+  followupThreadId, renderStructuredResultSection,
+} from '../ui/src/monitor.ts';
+import {
   buildCodexArgs,
   captureGitCheckpoint,
   detectEphemeralSupport,
@@ -2883,117 +2887,294 @@ test('对话隔离护栏：空参打开不回退选中其他对话任务，bound
   }
 });
 
-test('侧栏隔离感知摘要（paneScopeMeta）与 app_bind_job_conversation 认领/防劫持验证', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-pane-scope-meta-'));
-  try {
-    const store = new JobStore(tmpDir);
-    const jOther = store.createJob({
-      kind: 'exec',
-      cwd: 'D:\\repo-other',
-      prompt: '其他对话正在执行',
-      conversationId: 'conv-other-1',
-      conversationTitle: '其他主对话',
-    });
-    const jUnbound = store.createJob({
-      kind: 'exec',
-      cwd: 'D:\\repo-unbound',
-      prompt: '漏传 conversation_id 的任务',
-      conversationId: '',
-      groupId: 'grp-ui',
-      phase: 'frontend',
-    });
-    store.finishJob(jUnbound.id, 'completed', { lastMessage: '已完成' });
+test('paneScopeMeta 统计其他对话的活跃轮次，认领不得泄露归属或重复返回任务详情', async (t) => {
+  const { call } = createRuntimeFixture(t, {});
+  // 在同一服务中保持轮次活跃，避免重启迁移把运行中的任务改为失败。
+  const other = await activeJob(call, '等待其他对话', {
+    conversation_id: 'conv-other-1', conversation_title: '其他主对话',
+  });
+  const unbound = (await call('codex_exec', {
+    prompt: '漏传对话的任务', group_id: 'grp-ui', phase: 'frontend',
+  })).structuredContent.job;
+  assert.equal(unbound.status, 'completed');
+  const scope = { conversation_id: 'pane_tmp_new', include_skills: false, include_profile: false };
+  const { jobs, paneScopeMeta } = (await call('app_get_dashboard_state', scope)).structuredContent;
+  assert.deepEqual(jobs, []);
+  assert.equal(paneScopeMeta.otherRunningCount, 1);
+  assert.equal(paneScopeMeta.unboundTotalCount, 1);
+  assert.equal(paneScopeMeta.unboundFinishedCount, 1);
+  assert.deepEqual(paneScopeMeta.unboundJobs.map((job) => [job.id, job.phase]), [[unbound.id, 'frontend']]);
+  assert.deepEqual(paneScopeMeta.conversations.map((c) => [c.conversationId, c.runningCount]), [['conv-other-1', 1]]);
 
-    const client = createMcpTestClient(tmpDir);
-    try {
-      await client.request('initialize', { protocolVersion: '2025-03-26' });
+  const claim = { job_id: unbound.id, conversation_id: scope.conversation_id, conversation_title: '当前侧边栏会话' };
+  const rejected = await call('app_bind_job_conversation', { ...claim, job_id: other.id });
+  assert.equal(rejected.isError, true);
+  assert.deepEqual(rejected.structuredContent, { error: 'CONVERSATION_ALREADY_BOUND' });
+  assert.doesNotMatch(JSON.stringify(rejected), /conv-other-1|其他主对话|ownerConversationId/);
 
-      // 1. 临时侧栏会话拉取状态：jobs 必须为空，paneScopeMeta 返回未归属任务与已有对话摘要
-      const dashRes = await client.request('tools/call', {
-        name: 'app_get_dashboard_state',
-        arguments: {
-          conversation_id: 'pane_tmp_new',
-          include_skills: false,
-          include_profile: false,
-        },
-      });
-      const sc = dashRes.result.structuredContent;
-      assert.equal(sc.jobs.length, 0);
-      assert.ok(sc.paneScopeMeta);
-      assert.equal(sc.paneScopeMeta.unboundJobs.length, 1);
-      assert.equal(sc.paneScopeMeta.unboundJobs[0].id, jUnbound.id);
-      assert.equal(sc.paneScopeMeta.unboundJobs[0].phase, 'frontend');
-      assert.ok(sc.paneScopeMeta.conversations.some((c) => c.conversationId === 'conv-other-1'));
+  const first = await call('app_bind_job_conversation', claim);
+  assert.equal(first.isError, undefined);
+  assert.equal(first.structuredContent.bound, true);
+  assert.equal(first.structuredContent.job.conversationId, scope.conversation_id);
+  const again = await call('app_bind_job_conversation', { ...claim, conversation_title: '不得覆盖' });
+  assert.equal(again.isError, undefined);
+  assert.deepEqual(again.structuredContent, { bound: true, jobId: unbound.id });
+  assert.doesNotMatch(JSON.stringify(again), /漏传对话的任务/);
+  const after = (await call('app_get_dashboard_state', scope)).structuredContent;
+  assert.deepEqual(after.jobs.map((job) => [job.id, job.conversationTitle]), [[unbound.id, claim.conversation_title]]);
+  assert.deepEqual(after.paneScopeMeta.unboundJobs, []);
+  assert.equal(after.paneScopeMeta.otherRunningCount, 1);
+  await call('codex_job_cancel', { job_id: other.id });
+  assert.equal((await call('app_get_dashboard_state', scope)).structuredContent.paneScopeMeta.otherRunningCount, 0);
+});
 
-      // 2. 拒绝劫持已归属其他对话的任务
-      const hijackRes = await client.request('tools/call', {
-        name: 'app_bind_job_conversation',
-        arguments: {
-          job_id: jOther.id,
-          conversation_id: 'pane_tmp_new',
-        },
-      });
-      assert.equal(hijackRes.result.isError, true);
-      assert.equal(hijackRes.result.structuredContent.error, 'CONVERSATION_ALREADY_BOUND');
+test('open_codex_console 忽略其他对话的任务编号，只从当前对话推断项目、技能、标题和选中项', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  // 给两个项目放入不同技能，验证目录选择和实际技能扫描都遵守对话边界。
+  for (const name of ['local', 'foreign']) {
+    const skill = path.join(dir, name, '.agents', 'skills', 'scope-' + name);
+    fs.mkdirSync(skill, { recursive: true });
+    fs.writeFileSync(path.join(skill, 'SKILL.md'), '---\nname: scope-' + name + '\ndescription: 隔离验证\n---\n');
+  }
+  const own = (await call('codex_exec', {
+    cwd: path.join(dir, 'local'), prompt: '本地', conversation_id: 'local', conversation_title: '当前标题',
+  })).structuredContent.job;
+  const other = await activeJob(call, '等待其他项目', {
+    cwd: path.join(dir, 'foreign'), conversation_id: 'foreign', conversation_title: '其他标题',
+  });
+  for (const jobId of [other.id, 'missing']) {
+    const opened = await call('open_codex_console', { jobId, conversation_id: 'local' });
+    const state = opened.structuredContent;
+    assert.deepEqual(state.jobs.map((job) => job.id), [own.id]);
+    assert.equal(state.selectedJobId, own.id);
+    assert.equal(state.explicitJobSelection, false);
+    assert.equal(state.activeConversationTitle, '当前标题');
+    assert.equal(state.activeProjectCwd, own.cwd);
+    assert.equal(state.focusTab, 'dispatch');
+    assert.ok(state.availableSkills.some((skill) => skill.name === 'scope-local'));
+    assert.ok(!state.availableSkills.some((skill) => skill.name === 'scope-foreign'));
+    assert.match(opened.content[0].text, /运行中任务 0 个/);
+  }
+  const empty = (await call('open_codex_console', { jobId: other.id, conversation_id: 'empty' })).structuredContent;
+  assert.deepEqual([empty.selectedJobId, empty.activeProjectCwd, empty.activeConversationTitle], ['', '', '']);
+  assert.equal(empty.explicitJobSelection, false);
+  assert.ok(!empty.availableSkills.some((skill) => skill.name === 'scope-foreign'));
+  const allowed = (await call('open_codex_console', { jobId: ' ' + other.id + ' ', conversation_id: 'foreign' })).structuredContent;
+  assert.deepEqual([allowed.explicitJobSelection, allowed.selectedJobId, allowed.activeProjectCwd], [true, other.id, other.cwd]);
+  assert.ok(allowed.availableSkills.some((skill) => skill.name === 'scope-foreign'));
+  await call('codex_job_cancel', { job_id: other.id });
+});
 
-      // 3. 允许认领未归属任务，认领后当前侧栏立即能查到该任务且 unboundJobs 清空
-      const claimRes = await client.request('tools/call', {
-        name: 'app_bind_job_conversation',
-        arguments: {
-          job_id: jUnbound.id,
-          conversation_id: 'pane_tmp_new',
-          conversation_title: '当前侧边栏会话',
-        },
-      });
-      assert.equal(claimRes.result.isError, undefined);
-      assert.equal(claimRes.result.structuredContent.bound, true);
-      assert.equal(claimRes.result.structuredContent.job.conversationId, 'pane_tmp_new');
-
-      const afterClaim = await client.request('tools/call', {
-        name: 'app_get_dashboard_state',
-        arguments: {
-          conversation_id: 'pane_tmp_new',
-          include_skills: false,
-          include_profile: false,
-        },
-      });
-      assert.deepEqual(
-        afterClaim.result.structuredContent.jobs.map((j) => j.id),
-        [jUnbound.id],
-      );
-      assert.equal(afterClaim.result.structuredContent.paneScopeMeta.unboundJobs.length, 0);
-    } finally {
-      client.close();
+test('codex_fork 继承去空白后的父任务上下文与只读沙箱，任务详情和摘要保留准确来源', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const parent = (await call('codex_exec', {
+    prompt: '父任务执行', conversation_id: 'conv-fork-parent', conversation_title: '分叉测试对话',
+    group_id: 'grp-fork-1', project_name: '分叉项目', sandbox: 'read-only',
+  })).structuredContent.job;
+  assert.equal(parent.status, 'completed');
+  for (const [selector, expectedId] of [
+    [{ job_id: '  ' + parent.id + '  ', preset_id: 'daily-coding' }, parent.id],
+    [{ thread_id: '  ' + parent.threadId + '  ' }, ''],
+  ]) {
+    const result = await call('codex_fork', { ...selector, prompt: '分叉尝试替代方案', inject_rules: false });
+    const fork = result.structuredContent.job;
+    assert.equal(fork?.status, 'completed', result.content[0].text);
+    assert.equal(fork.kind, 'fork');
+    assert.equal(fork.parentThreadId, parent.threadId);
+    assert.equal(fork.parentJobId, expectedId);
+    for (const key of ['cwd', 'conversationId', 'conversationTitle', 'groupId', 'projectName', 'sandbox']) {
+      assert.equal(fork[key], parent[key], key);
     }
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    // 同时检查线程和轮次的实际权限，避免只有展示字段继承了只读值。
+    assert.equal(readRpc(dir, 'thread/fork').at(-1).params.sandbox, 'read-only');
+    assert.equal(readRpc(dir, 'turn/start').at(-1).params.sandboxPolicy.type, 'readOnly');
+    assert.equal(new JobStore(dir).getJob(fork.id).parentJobId, expectedId);
+    const dashboard = await call('app_get_dashboard_state', {
+      conversation_id: parent.conversationId, summary_only: true, selected_job_id: parent.id,
+      include_skills: false, include_profile: false,
+    });
+    const summary = dashboard.structuredContent.jobs.find((job) => job.id === fork.id);
+    assert.equal(summary.isSummary, true);
+    assert.equal(summary.parentJobId, expectedId);
+    assert.equal(summary.canSteer, false);
+  }
+  // 外部线程没有本地父任务，按预设再按全局默认值回退。
+  for (const [preset_id, expected] of [['readonly-research', 'read-only'], [undefined, 'workspace-write']]) {
+    const result = await call('codex_fork', { thread_id: ' external ', cwd: dir, prompt: '外部线程', preset_id });
+    assert.equal(result.structuredContent.job?.sandbox, expected, result.content[0].text);
   }
 });
 
-test('codex_fork 省略上下文时自动继承父任务 conversationId 与 groupId，且 UI 构建产物包含新监工结构', async (t) => {
+test('canSteer 只在长连接任务拥有活跃线程和轮次时为真，详情与摘要随轮次结束更新', async (t) => {
   const { call } = createRuntimeFixture(t, {});
-  const parentRes = await call('codex_exec', {
-    prompt: '父任务执行',
-    conversation_id: 'conv-fork-parent',
-    conversation_title: '分叉测试对话',
-    group_id: 'grp-fork-1',
-    phase: 'plan',
-  });
-  const parentJob = parentRes.structuredContent.job;
-  assert.equal(parentJob.status, 'completed');
+  const selected = (await call('codex_exec', { prompt: '选中项' })).structuredContent.job;
+  const active = await activeJob(call, '等待纠偏');
+  assert.equal(active.canSteer, true);
+  const options = { summary_only: true, selected_job_id: selected.id, include_skills: false, include_profile: false };
+  const dashboard = (await call('app_get_dashboard_state', options)).structuredContent;
+  const summary = dashboard.jobs.find((job) => job.id === active.id);
+  assert.equal(summary.isSummary, true);
+  assert.equal(summary.canSteer, true);
+  assert.equal(dashboard.jobs.find((job) => job.id === selected.id).canSteer, false);
+  const stopped = await call('codex_job_cancel', { job_id: active.id });
+  assert.equal(stopped.structuredContent.job.canSteer, false);
+  const after = (await call('app_get_dashboard_state', options)).structuredContent;
+  assert.equal(after.jobs.find((job) => job.id === active.id).canSteer, false);
+});
 
-  const forkRes = await call('codex_fork', {
-    job_id: parentJob.id,
-    prompt: '分叉尝试替代方案',
-  });
-  const forkedJob = forkRes.structuredContent.job;
-  assert.equal(forkedJob.status, 'completed');
-  assert.equal(forkedJob.kind, 'fork');
-  assert.equal(forkedJob.parentThreadId, parentJob.threadId);
-  assert.equal(forkedJob.conversationId, 'conv-fork-parent');
-  assert.equal(forkedJob.conversationTitle, '分叉测试对话');
-  assert.equal(forkedJob.groupId, 'grp-fork-1');
+test('JobStore 判定 canSteer 时逐项检查引擎、线程、轮次和实时控制句柄', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-can-steer-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new JobStore(dir);
+  const ready = { engine: 'app-server', threadId: 'thread', turnId: 'turn' };
+  for (const missing of [{ engine: 'exec' }, { threadId: '' }, { turnId: '' }]) {
+    const job = store.createJob({ ...ready, ...missing });
+    store.attachTurn(job.id, { active: () => true });
+    assert.equal(store.getJob(job.id).canSteer, false);
+  }
+  const job = store.createJob(ready);
+  assert.equal(store.getJob(job.id).canSteer, false);
+  let active = true;
+  store.attachTurn(job.id, { active: () => active });
+  assert.equal(store.getJob(job.id).canSteer, true);
+  // 结束通知可能先于任务终态，能力需要实时反映控制句柄的变化。
+  active = false;
+  assert.equal(store.getJob(job.id).canSteer, false);
+  store.finishJob(job.id, 'completed');
+  store.attachTurn(job.id, { active: () => true });
+  assert.equal(store.getJob(job.id).canSteer, false);
+});
 
+test('UI 签名覆盖未归属列表截断后的计数、配置和任务能力变化', () => {
+  const meta = {
+    unboundJobs: Array.from({ length: 12 }, (_, i) => ({ id: String(i), status: 'completed' })),
+    unboundTotalCount: 15, unboundFinishedCount: 13, otherRunningCount: 0, conversations: [],
+  };
+  const job = { id: 'job', status: 'running', engine: 'app-server' };
+  /** 只改变指定的任务、配置或侧栏字段，验证每个字段都能独立使签名失效。 */
+  const signature = (patch = {}, config = {}, scope = {}) =>
+    computeDashboardSignature([{ ...job, ...patch }], { ephemeral: false, ...config }, null, '', { ...meta, ...scope });
+  const initial = signature();
+  assert.equal(signature({}, {}, structuredClone(meta)), initial);
+  assert.notEqual(signature({}, {}, { unboundTotalCount: 14 }), initial);
+  assert.notEqual(signature({}, {}, { unboundFinishedCount: 12 }), initial);
+  assert.notEqual(signature({}, { ephemeral: true }), initial);
+  for (const patch of [
+    { canSteer: false }, { parentJobId: 'parent' }, { threadId: 'thread' }, { turnId: 'turn' },
+    { ephemeral: true }, { projectName: '另一个项目' },
+  ]) {
+    assert.notEqual(signature(patch), initial, JSON.stringify(patch));
+  }
+  assert.notEqual(signature({ canSteer: false }), signature({ canSteer: true }));
+});
+
+test('UI 返工必须持有终态持久线程，纠偏以服务端能力为准并兼容旧快照', () => {
+  const job = { status: 'completed', threadId: ' thread ', engine: 'app-server', turnId: 'turn' };
+  assert.equal(followupThreadId(job), 'thread');
+  for (const patch of [
+    { ephemeral: true }, { status: 'running' }, { threadId: '  ' }, { threadId: null },
+    { threadId: {} }, { threadId: '--last' }, { threadId: 'bad id' },
+  ]) {
+    assert.equal(followupThreadId({ ...job, ...patch }), '');
+  }
+  const running = { ...job, status: 'running' };
+  assert.equal(canSteerJob(running), true);
+  assert.equal(canSteerJob({ ...running, canSteer: true }), true);
+  assert.equal(canSteerJob({ ...running, canSteer: false }), false);
+  assert.equal(canSteerJob({ ...running, canSteer: 'false' }), false);
+  assert.equal(canSteerJob({ ...running, engine: 'exec' }), false);
+  assert.equal(canSteerJob({ ...running, threadId: '' }), false);
+  assert.equal(canSteerJob({ ...running, turnId: '' }), false);
+  assert.equal(canSteerJob(job), false);
+});
+
+test('UI 分叉在同线程多次返工后精确定位父任务，明确的父编号不可见时不猜测', () => {
+  const jobs = ['resume-2', 'resume-1', 'exec'].map((id) => ({ id, threadId: 'same' }));
+  assert.equal(findParentJob(jobs, { parentJobId: 'resume-1', parentThreadId: 'same' }), jobs[1]);
+  assert.equal(findParentJob(jobs, { parentJobId: 'exec' }), jobs[2]);
+  assert.equal(findParentJob(jobs, { parentJobId: 'hidden', parentThreadId: 'same' }), undefined);
+  assert.equal(findParentJob(jobs, { parentThreadId: 'same' }), jobs[0]);
+  assert.equal(findParentJob([{ threadId: '' }], {}), undefined);
+});
+
+test('UI 发单表单按会话隔离，纠偏和返工草稿按会话与任务隔离', () => {
+  const drafts = createDraftStore(() => ({ prompt: '', skills: [] }));
+  const form = drafts.dispatch('A');
+  form.prompt = '发单 A';
+  form.skills.push('skill');
+  assert.deepEqual(drafts.dispatch('B'), { prompt: '', skills: [] });
+  assert.equal(drafts.dispatch('A'), form);
+  const original = drafts.job('A', '1');
+  original.steerInput = '纠偏 A1';
+  original.resumeInput = '返工 A1';
+  assert.deepEqual(drafts.job('A', '2'), { steerInput: '', resumeInput: '' });
+  assert.deepEqual(drafts.job('B', '1'), { steerInput: '', resumeInput: '' });
+  // 模拟自动追踪切走后收到原任务提交成功的响应。
+  drafts.job('A', '2').resumeInput = '返工 A2';
+  drafts.job('B', '1').resumeInput = '返工 B1';
+  original.resumeInput = '';
+  assert.equal(drafts.job('A', '1').steerInput, '纠偏 A1');
+  assert.equal(drafts.job('A', '1').resumeInput, '');
+  assert.equal(drafts.job('A', '2').resumeInput, '返工 A2');
+  assert.equal(drafts.job('B', '1').resumeInput, '返工 B1');
+  assert.notEqual(drafts.job('a:b', 'c'), drafts.job('a', 'b:c'));
+  // 首次生成临时 pane_xxx 会话时，空会话下提前输入的发单草稿应无损迁移且不覆盖已有会话
+  const prePaneForm = drafts.dispatch('');
+  prePaneForm.prompt = '首屏提前输入的指令';
+  drafts.migrateDispatch('', 'pane_temp_1');
+  assert.equal(drafts.dispatch('pane_temp_1'), prePaneForm);
+  assert.equal(drafts.dispatch('pane_temp_1').prompt, '首屏提前输入的指令');
+  assert.deepEqual(drafts.dispatch(''), { prompt: '', skills: [] });
+  drafts.dispatch('').prompt = '不应覆盖已有会话';
+  drafts.migrateDispatch('', 'pane_temp_1');
+  assert.equal(drafts.dispatch('pane_temp_1').prompt, '首屏提前输入的指令');
+});
+
+test('UI 异常契约仅展示转义后的原始 JSON，不能误报通过、落盘或生成文件按钮', () => {
+  const badString = { toString: '<img src=x onerror=bad>' };
+  const change = { applied: false, summary: '说明', modifiedAreas: [], verificationCommands: [], risks: [] };
+  const brief = { conclusion: '调研', evidenceFiles: [], openQuestions: [] };
+  const review = { overallVerdict: 'pass', summary: '审查' };
+  for (const [schemaPreset, structuredResult] of [
+    ['review-findings', review],
+    ['', review],
+    ['review-findings', { ...review, findings: [null] }],
+    ['review-findings', { ...review, findings: [{ severity: 'low', file: 'a', line: '1', issue: '', suggestion: '' }] }],
+    ['code-change', { ...change, applied: 'false' }],
+    ['code-change', { ...change, modifiedAreas: [badString] }],
+    ['code-change', { ...change, summary: badString }],
+    ['research-brief', { ...brief, evidenceFiles: [null] }],
+    ['research-brief', { ...brief, openQuestions: [badString] }],
+    ['research-brief', { ...brief, extra: '未知字段' }],
+  ]) {
+    const html = renderStructuredResultSection({ id: 'x', schemaPreset, structuredResult });
+    assert.match(html, /契约格式异常/);
+    assert.match(html, /box-structured-result/);
+    assert.doesNotMatch(html, /未发现阻塞性问题|已落盘修改|data-open-file|<img|structured-card/);
+    if (JSON.stringify(structuredResult).includes('toString')) assert.match(html, /&lt;img/);
+  }
+});
+
+test('UI 合法契约按类型渲染卡片并转义文本、文件属性与任务编号', () => {
+  const attack = '"><img src=x>';
+  /** 用带引号的任务编号渲染契约内容，检查卡片与原始模式的转义。 */
+  const renderCard = (structuredResult, raw = false) =>
+    renderStructuredResultSection({ id: attack, cwd: '/repo', structuredResult }, raw);
+  const review = { overallVerdict: 'pass', summary: attack, findings: [] };
+  assert.match(renderCard(review), /未发现阻塞性问题/);
+  const change = { applied: false, summary: attack, modifiedAreas: [], verificationCommands: [attack], risks: [] };
+  assert.match(renderCard(change), /尚未落盘/);
+  assert.match(renderCard({ ...change, applied: true }), /已落盘修改/);
+  const brief = { conclusion: attack, evidenceFiles: [attack], openQuestions: [] };
+  assert.match(renderCard(brief), /data-open-file="&quot;&gt;&lt;img/);
+  for (const data of [review, change, brief]) {
+    assert.match(renderCard(data), /structured-card/);
+    assert.match(renderCard(data, true), /box-structured-result/);
+    assert.doesNotMatch(renderCard(data) + renderCard(data, true), /<img|契约格式异常/);
+  }
+});
+
+test('UI 构建产物包含新监工结构', () => {
   const uiHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'ui', 'dist', 'index.html'), 'utf8');
   for (const token of [
     'app_bind_job_conversation',
@@ -3009,77 +3190,82 @@ test('codex_fork 省略上下文时自动继承父任务 conversationId 与 grou
   }
 });
 
-test('app_delete_job 的 unbound_only 模式支持单删与清空未归属任务，且绝不误删已归属对话或运行中任务', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-unbound-del-'));
-  try {
-    const store = new JobStore(tmpDir);
-    const jBound = store.createJob({
-      kind: 'exec',
-      cwd: 'D:\\repo-bound',
-      prompt: '已归属对话任务',
-      conversationId: 'conv-safe',
-    });
-    store.finishJob(jBound.id, 'completed', { lastMessage: 'ok' });
-
-    const jUnbound1 = store.createJob({
-      kind: 'exec',
-      cwd: 'D:\\repo-u1',
-      prompt: '未归属历史 1',
-      conversationId: '',
-    });
-    store.finishJob(jUnbound1.id, 'completed', { lastMessage: 'u1' });
-
-    const jUnbound2 = store.createJob({
-      kind: 'exec',
-      cwd: 'D:\\repo-u2',
-      prompt: '未归属历史 2',
-      conversationId: '',
-    });
-    store.finishJob(jUnbound2.id, 'failed', { error: 'err' });
-
-    const jUnboundRunning = store.createJob({
-      kind: 'exec',
-      cwd: 'D:\\repo-u3',
-      prompt: '未归属运行中',
-      conversationId: '',
-    });
-
-    const client = createMcpTestClient(tmpDir);
-    try {
-      await client.request('initialize', { protocolVersion: '2025-03-26' });
-
-      // 1. 拒绝用 unbound_only 删除已归属对话的任务
-      const denyBound = await client.request('tools/call', {
-        name: 'app_delete_job',
-        arguments: { job_id: jBound.id, unbound_only: true },
-      });
-      assert.equal(denyBound.result.structuredContent.deletedCount, 0);
-
-      // 2. 允许单删已结束的未归属任务
-      const delOne = await client.request('tools/call', {
-        name: 'app_delete_job',
-        arguments: { job_id: jUnbound1.id, unbound_only: true },
-      });
-      assert.equal(delOne.result.structuredContent.deletedCount, 1);
-
-      // 3. 批量清空剩余已结束未归属任务：删掉 jUnbound2，保留 jBound 与 jUnboundRunning（重启加载后转为 failed，此处在内存测试为同进程检查）
-      const delRest = await client.request('tools/call', {
-        name: 'app_delete_job',
-        arguments: { job_id: 'ALL_FINISHED', unbound_only: true },
-      });
-      // 注意：子进程重启加载 jobs.json 时会将持久化中的 running 迁移为 failed，因此此处会清理 jUnbound2 和迁移后的 jUnboundRunning，但绝不删 jBound
-      assert.ok(delRest.result.structuredContent.deletedCount >= 1);
-
-      const checkBound = await client.request('tools/call', {
-        name: 'codex_job_status',
-        arguments: { job_id: jBound.id },
-      });
-      assert.equal(checkBound.result.isError, undefined);
-      assert.equal(checkBound.result.structuredContent.job.id, jBound.id);
-    } finally {
-      client.close();
+test('app_delete_job 拒绝非法筛选条件，空编号集合不修改内存或磁盘', async (t) => {
+  const { dir, call } = createRuntimeFixture(t, {});
+  const loose = (await call('codex_exec', { prompt: '未归属' })).structuredContent.job;
+  const bound = (await call('codex_exec', { prompt: '已有归属', conversation_id: 'safe' })).structuredContent.job;
+  const file = path.join(dir, 'jobs.json');
+  const before = fs.readFileSync(file, 'utf8');
+  for (const job_id of ['ALL_FINISHED', loose.id]) {
+    for (const filter of [
+      { unbound_only: 'false' }, { unbound_only: 1 }, { unbound_only: null },
+      { job_ids: null }, { job_ids: loose.id }, { job_ids: [loose.id, 123] },
+      { job_ids: [null], unbound_only: true }, { unbound_only: true, conversation_id: ' safe ' },
+    ]) {
+      const rejected = await call('app_delete_job', { job_id, ...filter });
+      assert.equal(rejected.isError, true);
+      assert.deepEqual(rejected.structuredContent, { error: 'INVALID_ARGUMENT', deletedCount: 0 });
     }
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    // 只有省略列表才能解除编号限制，去掉空白后的空集合也不得扩大范围。
+    for (const filter of [{}, { unbound_only: true }, { conversation_id: 'safe' }]) {
+      for (const job_ids of [[], ['  ']]) {
+        const result = await call('app_delete_job', { job_id, job_ids, ...filter });
+        assert.equal(result.isError, undefined);
+        assert.deepEqual(result.structuredContent, { deletedCount: 0 });
+      }
+    }
+  }
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  const state = await call('app_get_dashboard_state', { include_skills: false, include_profile: false });
+  assert.deepEqual(new Set(state.structuredContent.jobs.map((job) => job.id)), new Set([loose.id, bound.id]));
+});
+
+test('app_delete_job 的 unbound_only 只删除指定的未归属历史，保留运行中任务并隐藏列表', async (t) => {
+  const { call } = createRuntimeFixture(t, {});
+  const bound = (await call('codex_exec', { prompt: '已归属', conversation_id: 'conv-safe' })).structuredContent.job;
+  const first = (await call('codex_exec', { prompt: '单删' })).structuredContent.job;
+  const second = (await call('codex_exec', { prompt: '指定批删' })).structuredContent.job;
+  const last = (await call('codex_exec', { prompt: '拒绝轮次' })).structuredContent.job;
+  assert.equal(last.status, 'failed');
+  const running = await activeJob(call, '等待清理完成');
+  // 每次都检查精确条数与响应字段，防止拒绝删除时仍回传其他对话的列表。
+  for (const [job_id, job_ids, deletedCount] of [
+    [bound.id, undefined, 0], [running.id, undefined, 0], [first.id, [second.id], 0],
+    [first.id, undefined, 1], ['ALL_FINISHED', [' ' + second.id + ' ', bound.id, running.id], 1],
+    ['ALL_FINISHED', undefined, 1], ['ALL_FINISHED', undefined, 0],
+  ]) {
+    const result = await call('app_delete_job', { job_id, job_ids, unbound_only: true });
+    assert.equal(result.isError, undefined);
+    assert.deepEqual(result.structuredContent, { deletedCount });
+  }
+  const state = (await call('app_get_dashboard_state', { include_skills: false, include_profile: false })).structuredContent;
+  assert.deepEqual(state.jobs.map((job) => [job.id, job.status]), [[running.id, 'running'], [bound.id, 'completed']]);
+  await call('codex_job_cancel', { job_id: running.id });
+});
+
+test('JobStore 单删和批删共用对话、编号、目录和项目过滤，未归属模式取所有限制的交集', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-delete-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new JobStore(dir);
+  for (const bulk of [false, true]) {
+    const job = store.createJob({ cwd: dir, projectName: 'Example' });
+    store.finishJob(job.id, 'completed');
+    const target = bulk ? 'ALL_FINISHED' : job.id;
+    const allowed = { unboundOnly: true, jobIds: [job.id], cwd: dir, cwds: [dir], projectName: 'example' };
+    for (const filter of [
+      { ...allowed, jobIds: [] }, { ...allowed, jobIds: ['missing'] },
+      { ...allowed, cwd: 'other' }, { ...allowed, cwds: ['other'] }, { ...allowed, projectName: 'other' },
+      { conversationId: 'other' }, { jobIds: ['missing'] }, 'other',
+    ]) {
+      assert.equal(store.deleteJob(target, filter).deletedCount, 0);
+      assert.ok(store.getJob(job.id));
+    }
+    assert.equal(store.deleteJob(target, allowed).deletedCount, 1);
+    const bound = store.createJob({ conversationId: 'safe' });
+    store.finishJob(bound.id, 'completed');
+    const boundTarget = bulk ? 'ALL_FINISHED' : bound.id;
+    assert.equal(store.deleteJob(boundTarget, { conversationId: 'other', jobIds: [bound.id] }).deletedCount, 0);
+    assert.equal(store.deleteJob(boundTarget, { jobIds: [bound.id] }).deletedCount, 0);
+    assert.equal(store.deleteJob(boundTarget, { conversationId: 'safe' }).deletedCount, 1);
   }
 });

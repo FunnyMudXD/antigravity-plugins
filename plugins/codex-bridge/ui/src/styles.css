@@ -1765,6 +1765,7 @@ button.timeline-head[aria-expanded="true"]::before {
 .pane-focus-trigger {
   flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -1799,7 +1800,11 @@ button.timeline-head[aria-expanded="true"]::before {
 }
 
 .pane-focus-count {
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 11.5px;
   color: var(--fg-2);
   white-space: nowrap;
@@ -1811,13 +1816,19 @@ button.timeline-head[aria-expanded="true"]::before {
   border-radius: var(--radius);
   background: var(--surface-elevated);
   padding: 6px;
-  max-height: 240px;
+  max-height: min(240px, 32vh);
   overflow-y: auto;
   overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 4px;
   box-shadow: var(--shadow-sm);
+}
+
+/* 抽屉超出高度时滚动列表，保留每条任务的完整点击区域。 */
+.pane-job-drawer > *,
+.pane-scope-drawer > * {
+  flex-shrink: 0;
 }
 
 .pane-mini-group {
@@ -2627,9 +2638,67 @@ button.timeline-head[aria-expanded="true"]::before {
   max-height: min(260px, 36vh);
 }
 
+/* 状态详情和任务抽屉可以同时展开，剩余空间不足时由外层滚动到任务详情。 */
+.app-shell[data-surface="pane"] {
+  overflow-y: auto;
+}
+
+.app-shell[data-surface="pane"] .status-strip {
+  max-height: min(240px, 28vh);
+  overflow-y: auto;
+  grid-auto-rows: max-content;
+}
+
+.app-shell[data-surface="pane"] > main {
+  min-height: 210px;
+}
+
+.app-shell[data-surface="pane"] > main:has(> .pane-monitor-wrap),
+.app-shell[data-surface="pane"] .pane-monitor-wrap {
+  flex: 1 0 auto;
+  overflow: visible;
+}
+
+.app-shell[data-surface="pane"] .pane-monitor-wrap > .monitor-pane {
+  flex: 1 0 220px;
+  min-height: 220px;
+  height: 220px;
+}
+
+/* 极矮窗口使用外层统一滚动，避免详情区和外层争抢纵向滚动。 */
+@media (max-height: 480px) {
+  .app-shell[data-surface="pane"] .pane-monitor-wrap > .monitor-pane,
+  .app-shell[data-surface="pane"] .detail-scroll {
+    flex: none;
+    height: auto;
+    overflow: visible;
+  }
+}
+
 @container console (max-width: 480px) {
-  .app-shell[data-surface="pane"] .topbar-actions {
+  .app-shell[data-surface="pane"] .topbar-actions,
+  .pane-job-bar {
     flex-wrap: wrap;
+  }
+
+  /* 聚焦条独占首行，归属、刷新和清空按钮在下一行按实际宽度排列。 */
+  .pane-focus-trigger {
+    flex: 1 1 100%;
+  }
+
+  .pane-job-bar {
+    gap: 6px;
+    justify-content: flex-end;
+  }
+
+  .pane-job-bar .btn {
+    flex: none;
+  }
+
+  .app-shell[data-surface="pane"] .status-compact-item strong {
+    max-width: 45cqw;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 

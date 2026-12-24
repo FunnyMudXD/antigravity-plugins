@@ -101,6 +101,7 @@ export class JobStore {
       engineFallback: item.engineFallback === true,
       turnId: String(item.turnId || ''),
       parentThreadId: String(item.parentThreadId || ''),
+      parentJobId: String(item.parentJobId || '').trim(),
       groupId: String(item.groupId || '').trim().slice(0, 80),
       phase: String(item.phase || '').trim().slice(0, 60),
       slimRuntime: item.slimRuntime === true,
@@ -207,6 +208,7 @@ export class JobStore {
       engineFallback: params.engineFallback === true,
       turnId: params.turnId || '',
       parentThreadId: params.parentThreadId || '',
+      parentJobId: params.parentJobId || '',
       source: params.source || 'model',
       status: 'running',
       prompt: params.prompt || '',
@@ -821,76 +823,47 @@ export class JobStore {
   /**
    * 删除单条或全部已完成的历史任务（支持按对话 ID、任务 ID 集合、单目录、多文件夹分组目录列表或显式项目名筛选）
    * @param {string|undefined} jobId 指定任务 ID；若传 "ALL_FINISHED" 则清空所有非运行中任务
-   * @param {string|{ cwd?: string, cwds?: string[], projectName?: string, conversationId?: string, jobIds?: string[] }} [filter] 可选过滤条件（兼容旧版纯 cwd 字符串）
+   * @param {string|{ cwd?: string, cwds?: string[], projectName?: string, conversationId?: string, jobIds?: string[], unboundOnly?: boolean }} [filter] 可选过滤条件（兼容旧版纯 cwd 字符串）
    * @returns {{ deletedCount: number }} 删除条数
    */
   deleteJob(jobId, filter = '') {
-    const unboundOnly = typeof filter === 'object' && filter ? filter.unboundOnly === true : false;
-    if (jobId === 'ALL_FINISHED') {
-      const cwdFilter = typeof filter === 'string' ? filter : filter?.cwd || '';
-      const cwdsFilter =
-        typeof filter === 'object' && filter && Array.isArray(filter.cwds) ? filter.cwds : [];
-      const projectNameFilter =
-        typeof filter === 'object' && filter ? String(filter.projectName || '').trim().toLowerCase() : '';
-      const convFilter = typeof filter === 'object' && filter ? String(filter.conversationId || '').trim() : '';
-      const jobIdsFilter =
-        typeof filter === 'object' && filter && Array.isArray(filter.jobIds) ? filter.jobIds : [];
-      const targetKey = normalizeProjectPath(cwdFilter);
-      const targetCwdKeys = new Set(
-        cwdsFilter.map((item) => normalizeProjectPath(item)).filter(Boolean),
-      );
-      const targetJobIds = new Set(
-        jobIdsFilter.map((item) => String(item || '').trim()).filter(Boolean),
-      );
-      let deletedCount = 0;
-      for (const [id, job] of this.jobs.entries()) {
-        if (job.status !== 'running') {
-          const jobConv = String(job.conversationId || '').trim();
-          // 仅清理未归属任务模式：严格跳过所有已归属对话的任务
-          if (unboundOnly && jobConv) {
-            continue;
-          }
-          // 当同时传入 conversationId 或 jobIds 时：严禁通过 jobIds 误删已明确归属于其他对话的任务
-          if (!unboundOnly && (convFilter || targetJobIds.size > 0)) {
-            const matchConv = Boolean(convFilter) && jobConv === convFilter;
-            const matchJobId =
-              targetJobIds.has(id) && (!jobConv || (Boolean(convFilter) && jobConv === convFilter));
-            if (!matchConv && !matchJobId) {
-              continue;
-            }
-          }
-          if (projectNameFilter && String(job.projectName || '').trim().toLowerCase() !== projectNameFilter) {
-            continue;
-          }
-          if (targetCwdKeys.size > 0 && !targetCwdKeys.has(normalizeProjectPath(job.cwd))) {
-            continue;
-          }
-          if (targetKey && normalizeProjectPath(job.cwd) !== targetKey) {
-            continue;
-          }
-          this.jobs.delete(id);
-          deletedCount += 1;
-        }
+    const scope = typeof filter === 'string' ? { cwd: filter } : filter || {};
+    const conversationId = String(scope.conversationId || '').trim();
+    const projectName = String(scope.projectName || '').trim().toLowerCase();
+    const cwd = normalizeProjectPath(scope.cwd);
+    const cwds = new Set((Array.isArray(scope.cwds) ? scope.cwds : []).map(normalizeProjectPath).filter(Boolean));
+    // 显式空集合不能退化为无条件清理，互斥的归属条件也不应命中任何任务。
+    const jobIds = Array.isArray(scope.jobIds) ? new Set(cleanJobIds(scope.jobIds)) : null;
+    if (jobIds?.size === 0 || (scope.unboundOnly && conversationId)) return { deletedCount: 0 };
+
+    /** 检查候选任务是否已结束且符合全部清理范围，单删与批删使用相同的归属保护。 */
+    function matches(job) {
+      if (!job || job.status === 'running') return false;
+      const owner = String(job.conversationId || '').trim();
+      if (scope.unboundOnly && owner) return false;
+      // 对话清理包含本对话及显式选中的未归属任务，编号不能授权删除其他对话的记录。
+      if (conversationId || jobIds) {
+        const inConversation = conversationId && owner === conversationId;
+        if (!inConversation && (owner || !jobIds?.has(job.id))) return false;
       }
-      this.#persist();
-      return { deletedCount };
+      if (projectName && String(job.projectName || '').trim().toLowerCase() !== projectName) return false;
+      const key = normalizeProjectPath(job.cwd);
+      return (!cwd || key === cwd) && (!cwds.size || cwds.has(key));
     }
 
-    const job = this.jobs.get(jobId);
-    if (!job || job.status === 'running') {
-      return { deletedCount: 0 };
+    let deletedCount = 0;
+    const ids = jobId === 'ALL_FINISHED' ? this.jobs.keys() : [jobId];
+    for (const id of ids) {
+      if (!matches(this.jobs.get(id))) continue;
+      this.jobs.delete(id);
+      deletedCount += 1;
     }
-    // 仅允许删除未归属任务时，拒绝删除已绑定对话的任务
-    if (unboundOnly && String(job.conversationId || '').trim()) {
-      return { deletedCount: 0 };
-    }
-    this.jobs.delete(jobId);
-    this.#persist();
-    return { deletedCount: 1 };
+    if (deletedCount) this.#persist();
+    return { deletedCount };
   }
 
   /**
-   * 获取单个任务快照（附带实时已耗时秒数与静默秒数，兼容旧版历史字段）
+   * 获取单个任务快照，实时计算耗时、静默时长和当前轮次能否接受纠偏
    * @param {string} jobId 任务 ID
    * @returns {object|null} 任务副本
    */
@@ -908,6 +881,9 @@ export class JobStore {
         : 0;
     return {
       ...structuredClone(job),
+      // 轮次结束和任务落盘之间存在时间差，不能仅凭历史编号判断能否纠偏。
+      canSteer: job.status === 'running' && job.engine === 'app-server' &&
+        Boolean(job.threadId && job.turnId && this.#turnControls.get(jobId)?.active()),
       elapsedSec,
       idleSec,
     };

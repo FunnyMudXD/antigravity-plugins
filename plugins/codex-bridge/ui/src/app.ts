@@ -4,6 +4,10 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
+import {
+  canSteerJob, computeDashboardSignature, createDraftStore, esc, findParentJob,
+  followupThreadId, formatRelativeFileLabel, renderCappedTextBlock, renderStructuredResultSection,
+} from './monitor';
 
 type ReasoningEffort = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
 
@@ -59,7 +63,7 @@ interface Preset {
   schemaPreset?: string;
 }
 
-interface PluginConfig {
+export interface PluginConfig {
   enableHooks: boolean;
   slimRuntime: boolean;
   ephemeral: boolean;
@@ -95,13 +99,15 @@ interface JobEvent {
   detail: string;
 }
 
-interface JobItem {
+export interface JobItem {
   groupId?: string;
   phase?: string;
   engine?: 'app-server' | 'exec';
   engineFallback?: boolean;
   turnId?: string;
   parentThreadId?: string;
+  parentJobId?: string;
+  canSteer?: boolean;
   slimRuntime?: boolean;
   slimFallback?: boolean;
   ephemeral?: boolean;
@@ -170,7 +176,7 @@ interface ConversationSummary {
   latestUpdatedAt?: string;
 }
 
-interface PaneScopeMeta {
+export interface PaneScopeMeta {
   otherRunningCount: number;
   unboundTotalCount?: number;
   unboundFinishedCount?: number;
@@ -209,7 +215,7 @@ interface RateWindow {
   isExpired: boolean;
 }
 
-interface CodexProfile {
+export interface CodexProfile {
   defaultModel: string;
   reasoningEffort: string;
   serviceTier: string;
@@ -239,6 +245,27 @@ type ScopeMode = 'conversation' | 'project' | 'all';
 const timelineModes = { concise: '简洁', default: '默认', detailed: '详细' } as const;
 type TimelineVerbosity = keyof typeof timelineModes;
 
+/** 按当前配置和项目路径创建全新的发单表单，技能数组和预设随会话独立保存。 */
+function createDispatchForm(config?: PluginConfig | null, cwd = '') {
+  return {
+    selectedPresetId: 'daily-coding',
+    cwd: cwd || config?.defaultCwd || '',
+    prompt: '',
+    model: config?.defaultModel || '',
+    reasoningEffort: normalizeReasoningEffort(config?.defaultReasoningEffort),
+    sandbox: config?.defaultSandbox ?? 'workspace-write',
+    worktree: config?.defaultWorktree ?? false,
+    mode: 'exec' as 'exec' | 'review',
+    reviewMode: 'uncommitted' as 'uncommitted' | 'base' | 'commit',
+    baseBranch: '',
+    commitSha: '',
+    timeoutSec: config?.defaultTimeoutSec ?? 300,
+    skipGitRepoCheck: config?.skipGitRepoCheck ?? false,
+    skills: [] as string[],
+    skillInput: '',
+  };
+}
+
 const state = {
   // 轮询只替换任务数据，保留当前会话的档位和逐条展开记录。
   timelineVerbosity: 'default' as TimelineVerbosity,
@@ -256,22 +283,10 @@ const state = {
   scopeMode: 'all' as ScopeMode,
   selectedProjectKey: 'ALL',
   selectedJobId: '',
-  selectedPresetId: 'daily-coding',
-  dispatchForm: {
-    cwd: '',
-    prompt: '',
-    model: '',
-    reasoningEffort: '' as ReasoningEffort,
-    sandbox: 'workspace-write' as 'read-only' | 'workspace-write',
-    worktree: false,
-    mode: 'exec' as 'exec' | 'review',
-    reviewMode: 'uncommitted' as 'uncommitted' | 'base' | 'commit',
-    baseBranch: '',
-    commitSha: '',
-    timeoutSec: 300,
-    skipGitRepoCheck: false,
-    skills: [] as string[],
-    skillInput: '',
+  scopeVersion: 0,
+  // 表单按需取得，保证创建时已应用本会话的项目路径和配置。
+  get dispatchForm(): ReturnType<typeof createDispatchForm> {
+    return drafts.dispatch(this.activeConversationId);
   },
   settingsForm: {
     enableHooks: true,
@@ -298,8 +313,7 @@ const state = {
   paneJobListExpanded: false,
   paneScopeDrawerOpen: false,
   structuredRawModes: new Set<string>(),
-  resumeInput: '',
-  steerInput: '',
+  pendingMonitorRefresh: false,
   steeringJobId: '',
   claimingJobId: '',
   deletingUnboundJobId: '',
@@ -312,7 +326,7 @@ const state = {
   usageRefreshing: false,
   submitting: false,
   savingConfig: false,
-  pollingInFlight: false,
+  pollingVersion: -1,
   pendingForceRefresh: false,
   canSendMessage: false,
   lastDashboardSignature: '',
@@ -320,6 +334,10 @@ const state = {
   lastRenderedJobId: '',
   lastTimelineHtml: '',
   lastDynamicBodyHtml: '',
+  lastMetaDrawerHtml: '',
+  lastPaneSwitcherHtml: '',
+  lastProjectOptions: '',
+  lastStatusStripHtml: '',
   lastJobListHtml: '',
   skillsLoaded: false,
   lastProfileFetchAt: 0,
@@ -330,6 +348,26 @@ const state = {
   toast: '',
   toastTimer: 0 as number | undefined,
 };
+
+const drafts = createDraftStore(() => createDispatchForm(state.config, state.activeProjectCwd));
+
+/** 取回任务所属会话的输入草稿，全局视图也按任务自身的会话编号隔离。 */
+function jobDraft(job: JobItem) {
+  return drafts.job(state.activeConversationId || job.conversationId || '', job.id);
+}
+
+/** 根据首包配置初始化当前会话的默认值，切回旧对话时保留已经编辑的字段。 */
+function syncDispatchDefaults(config: PluginConfig, firstLoad: boolean): void {
+  if (!firstLoad) return;
+  const form = state.dispatchForm;
+  const defaults = createDispatchForm(config, state.activeProjectCwd);
+  // 初次连接期间也允许提前输入指令和路径，配置包只负责提供其他选项的默认值。
+  Object.assign(form, {
+    cwd: form.cwd || defaults.cwd, model: form.model || defaults.model,
+    reasoningEffort: form.reasoningEffort || defaults.reasoningEffort, sandbox: defaults.sandbox,
+    worktree: defaults.worktree, timeoutSec: defaults.timeoutSec, skipGitRepoCheck: defaults.skipGitRepoCheck,
+  });
+}
 
 /**
  * 渲染统一风格的极简内联 SVG 图标（1.75px 描边、零外链请求，遵循 MCP App CSP 与无障碍规范）
@@ -422,91 +460,6 @@ function showToast(message: string): void {
   }, 2600);
 }
 
-/** 详情区大文本块默认折叠阈值（字符数），避免数十万字日志一次性塞入 WebView 造成卡顿黑屏 */
-const MAX_INLINE_TEXT_CHARS = 12000;
-
-/**
- * 渲染支持按需展开的大文本容器，超过阈值时默认截断并附带展开/收起按钮
- * @param rawText 原始文本内容
- * @param blockKey 唯一展开键（如 `${jobId}:lastMessage`）
- * @param boxClass 容器 CSS 类名（result-box / doctor-box）
- * @param scrollKey 滚动记忆键名
- * @param extraStyle 附加行内样式
- * @returns HTML 字符串
- */
-function renderCappedTextBlock(
-  rawText: string,
-  blockKey: string,
-  boxClass: string,
-  scrollKey: string,
-  extraStyle = '',
-): string {
-  const text = String(rawText || '');
-  const isLong = text.length > MAX_INLINE_TEXT_CHARS;
-  const isExpanded = state.expandedTextBlocks.has(blockKey);
-  const displayText = isLong && !isExpanded ? `${text.slice(0, MAX_INLINE_TEXT_CHARS)}\n\n……（内容较长已折叠，点击下方按钮查看全部）` : text;
-  const sizeKb = Math.max(1, Math.ceil(text.length / 1024));
-  const styleAttr = extraStyle ? ` style="${extraStyle}"` : '';
-  const toggleBtn = isLong
-    ? `<button type="button" class="text-expand-btn" data-expand-text="${esc(blockKey)}">${
-        isExpanded ? '收起长文本' : `展开全部（约 ${sizeKb} KB）`
-      }</button>`
-    : '';
-  return `<div class="${boxClass}" data-scroll-key="${esc(scrollKey)}"${styleAttr}>${esc(displayText)}</div>${toggleBtn}`;
-}
-
-/**
- * 将位于当前工作目录下的改动文件路径转为精简相对路径，减少狭长侧边栏的换行占用
- * @param filePath 原始文件路径
- * @param cwd 当前任务工作目录
- * @returns 展示用的精简路径文案
- */
-function formatRelativeFileLabel(filePath: string, cwd: string): string {
-  const unifiedFile = String(filePath || '').replace(/\\/g, '/');
-  const unifiedCwd = String(cwd || '').replace(/\\/g, '/').replace(/\/+$/, '');
-  if (!unifiedCwd) return unifiedFile;
-  const cmpFile = /^[a-zA-Z]:/.test(unifiedFile) ? unifiedFile.toLowerCase() : unifiedFile;
-  const cmpCwd = /^[a-zA-Z]:/.test(unifiedCwd) ? unifiedCwd.toLowerCase() : unifiedCwd;
-  if (cmpFile.startsWith(`${cmpCwd}/`)) {
-    return unifiedFile.slice(unifiedCwd.length + 1);
-  }
-  return unifiedFile;
-}
-
-/**
- * 生成轻量级状态结构签名，避免每次轮询对数 MB 任务对象执行完整 JSON.stringify
- * @param jobs 任务列表
- * @param config 插件配置
- * @param profile 本机档案
- * @param activeCwd 当前项目目录
- * @param scopeMeta 侧栏隔离感知摘要
- * @returns 轻量签名字符串
- */
-function computeDashboardSignature(
-  jobs: JobItem[],
-  config: PluginConfig | null,
-  profile: CodexProfile | null,
-  activeCwd: string,
-  scopeMeta: PaneScopeMeta | null = null,
-): string {
-  const jobSig = jobs
-    .map(
-      (j) =>
-        `${j.id}:${j.status}:${j.engine || ''}:${j.engineFallback ? 1 : 0}:${j.parentThreadId || ''}:${j.groupId || ''}:${j.phase || ''}:${j.elapsedSec}:${j.idleSec ?? 0}:${j.updatedAt || ''}:${j.events?.length ?? 0}:${j.changedFiles?.length ?? 0}:${j.lastMessage?.length ?? 0}:${j.rolledBack ? 1 : 0}:${j.stalled ? 1 : 0}:${j.isSummary ? 1 : 0}`,
-    )
-    .join('|');
-  const cfgSig = config
-    ? `${config.defaultModel}|${config.defaultReasoningEffort || ''}|${config.defaultSandbox}|${config.defaultSyncWaitSec}|${config.slimRuntime ? 1 : 0}|${config.enableHooks ? 1 : 0}`
-    : '';
-  const profileSig = profile
-    ? `${profile.defaultModel}|${profile.account?.email || ''}|${profile.usage?.updatedAt || ''}|${profile.usage?.primary?.usedPercent ?? -1}|${profile.usage?.secondary?.usedPercent ?? -1}`
-    : '';
-  const metaSig = scopeMeta
-    ? `${scopeMeta.otherRunningCount}|${scopeMeta.unboundJobs.map((u) => `${u.id}:${u.status}:${u.elapsedSec}`).join(',')}|${scopeMeta.conversations.map((c) => `${c.conversationId}:${c.runningCount}/${c.totalCount}`).join(',')}`
-    : '';
-  return `${activeCwd}#${cfgSig}#${profileSig}#${metaSig}#${jobSig}`;
-}
-
 /**
  * 将本地绝对或相对路径转为 Antigravity 可打开的 file:// URI
  * @param filePath 文件路径
@@ -529,19 +482,6 @@ function toFileUri(filePath: string, cwd: string): string {
 }
 
 /**
- * HTML 文本转义，防止任务输出或路径触发 XSS
- * @param value 原始文本
- * @returns 安全转义后的字符串
- */
-function esc(value: unknown): string {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-/**
  * 格式化时间线短时间（HH:MM:SS）
  * @param iso ISO 时间戳
  * @returns 时分秒字符串
@@ -559,7 +499,7 @@ function formatShortTime(iso: string): string {
 function applyPreset(presetId: string): void {
   const preset = state.config?.presets.find((p) => p.id === presetId);
   if (!preset) return;
-  state.selectedPresetId = preset.id;
+  state.dispatchForm.selectedPresetId = preset.id;
   state.dispatchForm.mode = preset.mode;
   state.dispatchForm.sandbox = preset.sandbox;
   state.dispatchForm.worktree = preset.worktree;
@@ -822,6 +762,8 @@ function ensurePaneConversationId(): string {
   if (state.activeConversationId) return state.activeConversationId;
   if (!state.canSendMessage) return '';
   const generated = `pane_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  // 初次生成临时编号时迁移空会话下已输入的发单草稿，并保留宿主首包和已显式绑定的未归属任务。
+  drafts.migrateDispatch('', generated);
   state.activeConversationId = generated;
   state.activeConversationTitle = '当前侧边栏会话';
   state.scopeMode = 'conversation';
@@ -836,8 +778,15 @@ function ensurePaneConversationId(): string {
 function bindConversationScope(convId: string, convTitle = ''): void {
   const cleaned = String(convId || '').trim();
   if (!cleaned) return;
-  // 切换到新对话时清空旧的绑定与追踪状态，防止面板复用残留上一个对话的任务
-  if (state.activeConversationId && state.activeConversationId !== cleaned) {
+  // 即便再次绑定同一编号，首包也比在途轮询更新。新会话可直接发起自己的请求。
+  state.scopeVersion += 1;
+  state.pendingForceRefresh = false;
+  if (state.activeConversationId !== cleaned) {
+    state.jobs = [];
+    state.paneScopeMeta = null;
+    state.activeProjectCwd = '';
+    state.confirmRollbackJobId = '';
+    state.rollbackConflicts = [];
     state.boundJobIds = [];
     state.selectedJobId = '';
     state.knownConversationJobIds.clear();
@@ -915,18 +864,21 @@ function removeSkillFromForm(name: string): void {
 }
 
 /**
- * 从 MCP Server 按需拉取最新配置与任务队列状态（侧边栏仅拉本对话，大队列时非选中任务仅拉轻量摘要）
+ * 按当前会话拉取仪表盘状态，丢弃绑定切换前发出的旧请求。
+ * @param forceRender 是否强制重绘
+ * @param options 仅刷新详情时可跳过技能与档案查询
  */
 async function refreshDashboardState(
   forceRender = false,
   options?: { detailOnly?: boolean },
 ): Promise<void> {
-  if (state.pollingInFlight) {
+  const version = state.scopeVersion;
+  if (state.pollingVersion === version) {
     // 用户主动刷新或切换摘要任务撞上后台轮询时排队补刷，绝不静默丢弃
     if (forceRender) state.pendingForceRefresh = true;
     return;
   }
-  state.pollingInFlight = true;
+  state.pollingVersion = version;
   try {
     const inPane = isConversationPane();
     // 侧边栏发轮询前必须保证存在会话 ID（真实 ID 或临时 pane_xxx），绝不发出无过滤的全局查询
@@ -951,6 +903,8 @@ async function refreshDashboardState(
         include_profile: shouldIncludeProfile,
       },
     });
+    // 旧会话的响应不能写入任务、抽屉摘要或用于去重的签名。
+    if (version !== state.scopeVersion) return;
     const sc = (
       res as {
         structuredContent?: {
@@ -1001,17 +955,7 @@ async function refreshDashboardState(
       const firstLoad = !state.config;
       state.config = sc.config;
       syncSettingsForm(sc.config, firstLoad);
-      if (firstLoad) {
-        state.dispatchForm.cwd = state.activeProjectCwd || sc.config.defaultCwd || '';
-        state.dispatchForm.model = sc.config.defaultModel || '';
-        state.dispatchForm.reasoningEffort = normalizeReasoningEffort(
-          sc.config.defaultReasoningEffort,
-        );
-        state.dispatchForm.sandbox = sc.config.defaultSandbox;
-        state.dispatchForm.worktree = sc.config.defaultWorktree;
-        state.dispatchForm.timeoutSec = sc.config.defaultTimeoutSec;
-        state.dispatchForm.skipGitRepoCheck = sc.config.skipGitRepoCheck;
-      }
+      syncDispatchDefaults(sc.config, firstLoad);
     }
 
     const prevSelectedId = state.selectedJobId;
@@ -1073,12 +1017,15 @@ async function refreshDashboardState(
       render();
     }
   } catch (err) {
-    showToast(`刷新状态失败: ${(err as Error).message}`);
+    if (version === state.scopeVersion) showToast(`刷新状态失败: ${(err as Error).message}`);
   } finally {
-    state.pollingInFlight = false;
-    if (state.pendingForceRefresh) {
-      state.pendingForceRefresh = false;
-      void refreshDashboardState(true, { detailOnly: true });
+    // 只释放本代请求的占用，旧请求晚到时不能取消新会话的补刷。
+    if (state.pollingVersion === version) {
+      state.pollingVersion = -1;
+      if (state.pendingForceRefresh) {
+        state.pendingForceRefresh = false;
+        void refreshDashboardState(true, { detailOnly: true });
+      }
     }
   }
 }
@@ -1087,7 +1034,9 @@ async function refreshDashboardState(
  * 从面板手动提交任务给本地 codex-cli（异步后台启动，立即切到监工视图）
  */
 async function submitManualTask(): Promise<void> {
+  const convId = ensurePaneConversationId();
   const form = state.dispatchForm;
+  const submittedPrompt = form.prompt;
   if (!form.cwd.trim()) {
     showToast('请先填写目标工作目录（绝对路径）');
     return;
@@ -1101,14 +1050,13 @@ async function submitManualTask(): Promise<void> {
   render();
   try {
     const isReview = form.mode === 'review';
-    const convId = ensurePaneConversationId();
     const convTitle = state.activeConversationTitle || undefined;
     const res = await app.callServerTool({
       name: isReview ? 'codex_review' : 'codex_exec',
       arguments: isReview
         ? {
             cwd: form.cwd.trim(),
-            preset_id: state.selectedPresetId || undefined,
+            preset_id: form.selectedPresetId || undefined,
             mode: form.reviewMode,
             base_branch: form.baseBranch.trim() || undefined,
             commit_sha: form.commitSha.trim() || undefined,
@@ -1125,7 +1073,7 @@ async function submitManualTask(): Promise<void> {
         : {
             cwd: form.cwd.trim(),
             prompt: form.prompt.trim(),
-            preset_id: state.selectedPresetId || undefined,
+            preset_id: form.selectedPresetId || undefined,
             model: form.model.trim() || undefined,
             reasoning_effort: form.reasoningEffort || undefined,
             sandbox: form.sandbox,
@@ -1142,6 +1090,9 @@ async function submitManualTask(): Promise<void> {
 
     const sc = (res as { structuredContent?: { job?: JobItem; error?: string } }).structuredContent;
     if (sc?.job) {
+      // 只清除本次发出的内容，保留等待期间输入的新指令和其他会话的表单。
+      if (form.prompt === submittedPrompt) form.prompt = '';
+      if (convId !== state.activeConversationId) return;
       if (isConversationPane()) {
         // 右侧边栏始终保持当前对话隔离，绝不回退到项目/全局视图
         state.scopeMode = 'conversation';
@@ -1159,7 +1110,6 @@ async function submitManualTask(): Promise<void> {
       }
       state.selectedJobId = sc.job.id;
       state.activeTab = 'monitor';
-      state.dispatchForm.prompt = '';
       showToast(`已派发任务 ${sc.job.id}`);
       await refreshDashboardState(true);
     } else {
@@ -1178,7 +1128,14 @@ async function submitManualTask(): Promise<void> {
  * @param job 目标任务
  */
 async function submitResumeTask(job: JobItem): Promise<void> {
-  const feedback = state.resumeInput.trim();
+  // 不带线程编号时服务端会续聊同目录的最近线程，因此界面与提交入口都必须拦截。
+  const threadId = followupThreadId(job);
+  if (!threadId) {
+    showToast('当前任务没有可续聊的持久线程，无法返工');
+    return;
+  }
+  const draft = jobDraft(job);
+  const feedback = draft.resumeInput.trim();
   if (!feedback) {
     showToast('请先输入返工或追问说明');
     return;
@@ -1191,8 +1148,7 @@ async function submitResumeTask(job: JobItem): Promise<void> {
       arguments: {
         cwd: job.cwd,
         prompt: feedback,
-        thread_id: job.threadId || undefined,
-        use_last: !job.threadId,
+        thread_id: threadId,
         model: job.model || undefined,
         conversation_id: job.conversationId || state.activeConversationId || undefined,
         conversation_title: job.conversationTitle || state.activeConversationTitle || undefined,
@@ -1202,10 +1158,14 @@ async function submitResumeTask(job: JobItem): Promise<void> {
     });
     const sc = (res as { structuredContent?: { job?: JobItem; error?: string } }).structuredContent;
     if (sc?.job) {
-      state.selectedJobId = sc.job.id;
-      state.resumeInput = '';
+      if (draft.resumeInput.trim() === feedback) draft.resumeInput = '';
+      if (draft !== jobDraft(job)) return;
+      // 同会话内切换查看其他任务时保留用户当前焦点，仍弹出提示并刷新队列
+      if (state.lastRenderedJobId === job.id) {
+        state.selectedJobId = sc.job.id;
+      }
       showToast(`已发起返工任务 ${sc.job.id}`);
-      await refreshDashboardState();
+      await refreshDashboardState(true);
     } else {
       showToast(sc?.error || '发起返工失败');
     }
@@ -1238,6 +1198,7 @@ async function claimUnboundJob(jobId: string): Promise<void> {
       },
     });
     const sc = (res as { structuredContent?: { bound?: boolean; error?: string } }).structuredContent;
+    if (convId !== state.activeConversationId) return;
     if (sc?.bound) {
       state.selectedJobId = cleanedId;
       state.paneScopeDrawerOpen = false;
@@ -1325,6 +1286,7 @@ async function attachToConversation(convId: string, convTitle = ''): Promise<voi
   const cleaned = String(convId || '').trim();
   if (!cleaned) return;
   bindConversationScope(cleaned, convTitle);
+  render();
   showToast(`已关联到会话 ${convTitle || cleaned.slice(0, 8)}`);
   await refreshDashboardState(true);
 }
@@ -1334,7 +1296,13 @@ async function attachToConversation(convId: string, convTitle = ''): Promise<voi
  * @param job 运行中的目标任务
  */
 async function submitSteerTask(job: JobItem): Promise<void> {
-  const prompt = state.steerInput.trim();
+  // 键盘回车和点击共用能力校验，避免在轮次结束后发送旧指令。
+  if (!canSteerJob(job)) {
+    showToast('轮次初始化中或已结束，暂时无法纠偏');
+    return;
+  }
+  const draft = jobDraft(job);
+  const prompt = draft.steerInput.trim();
   if (!prompt) {
     showToast('请先输入纠偏说明');
     return;
@@ -1351,10 +1319,11 @@ async function submitSteerTask(job: JobItem): Promise<void> {
       },
     });
     const sc = (res as { structuredContent?: { error?: string; jobId?: string } }).structuredContent;
-    if (sc?.error) {
-      showToast(sc.error);
+    if (sc?.error || sc?.jobId !== job.id) {
+      showToast(sc?.error || '纠偏未得到确认');
     } else {
-      state.steerInput = '';
+      if (draft.steerInput.trim() === prompt) draft.steerInput = '';
+      if (draft !== jobDraft(job)) return;
       showToast('已向运行中的任务发送纠偏指令');
       await refreshDashboardState(true, { detailOnly: true });
     }
@@ -1371,12 +1340,13 @@ async function submitSteerTask(job: JobItem): Promise<void> {
  * @param job 父任务记录
  */
 async function submitForkTask(job: JobItem): Promise<void> {
-  const prompt = state.resumeInput.trim();
+  const draft = jobDraft(job);
+  const prompt = draft.resumeInput.trim();
   if (!prompt) {
     showToast('请先在下方输入分叉后的任务指令');
     return;
   }
-  if (job.ephemeral || !job.threadId) {
+  if (!followupThreadId(job)) {
     showToast('当前任务为临时会话或尚无持久 Thread ID，无法分叉');
     return;
   }
@@ -1389,6 +1359,8 @@ async function submitForkTask(job: JobItem): Promise<void> {
         job_id: job.id,
         cwd: job.cwd,
         prompt,
+        // 显式继承父任务权限，避免只读任务落入可写的默认配置。
+        sandbox: job.sandbox || undefined,
         model: job.model || undefined,
         conversation_id: job.conversationId || state.activeConversationId || undefined,
         conversation_title: job.conversationTitle || state.activeConversationTitle || undefined,
@@ -1399,8 +1371,11 @@ async function submitForkTask(job: JobItem): Promise<void> {
     });
     const sc = (res as { structuredContent?: { job?: JobItem; error?: string } }).structuredContent;
     if (sc?.job) {
-      state.selectedJobId = sc.job.id;
-      state.resumeInput = '';
+      if (draft.resumeInput.trim() === prompt) draft.resumeInput = '';
+      if (draft !== jobDraft(job)) return;
+      if (state.lastRenderedJobId === job.id) {
+        state.selectedJobId = sc.job.id;
+      }
       state.lastDashboardSignature = '';
       showToast(`已创建分叉任务 ${sc.job.id}`);
       await refreshDashboardState(true);
@@ -1416,14 +1391,11 @@ async function submitForkTask(job: JobItem): Promise<void> {
 }
 
 /**
- * 点击分叉链路芯片时跳转到当前列表中的父任务；若父任务不在当前视角则复制父线程 ID
- * @param parentThreadId 父会话 Thread ID
+ * 跳转到当前视角下的精确父任务，不可见时复制可用的父编号。
+ * @param child 当前分叉任务
  */
-async function jumpToParentJob(parentThreadId: string): Promise<void> {
-  const cleaned = String(parentThreadId || '').trim();
-  if (!cleaned) return;
-  const visible = getFilteredJobs();
-  const parent = visible.find((j) => j.threadId === cleaned);
+async function jumpToParentJob(child: JobItem): Promise<void> {
+  const parent = findParentJob(getFilteredJobs(), child);
   if (parent) {
     state.selectedJobId = parent.id;
     state.userLockedSelection = true;
@@ -1435,11 +1407,14 @@ async function jumpToParentJob(parentThreadId: string): Promise<void> {
     }
     return;
   }
+  const identifier = child.parentThreadId?.trim() || child.parentJobId?.trim();
+  if (!identifier) return;
+  const label = child.parentThreadId?.trim() ? '父线程 ID' : '父任务 ID';
   try {
-    await navigator.clipboard.writeText(cleaned);
-    showToast(`父任务不在当前视角，已复制 Thread ID：${cleaned.slice(0, 12)}`);
+    await navigator.clipboard.writeText(identifier);
+    showToast(`父任务不在当前视角，已复制${label}：${identifier.slice(0, 12)}`);
   } catch {
-    showToast(`父线程 ID：${cleaned}`);
+    showToast(`${label}：${identifier}`);
   }
 }
 
@@ -1640,7 +1615,8 @@ async function refreshLiveUsage(silent = false): Promise<void> {
       const stripHost = document.querySelector('.status-strip-wrap');
       if (silent && stripHost) {
         const tmp = document.createElement('div');
-        tmp.innerHTML = renderStatusStrip().trim();
+        state.lastStatusStripHtml = renderStatusStrip();
+        tmp.innerHTML = state.lastStatusStripHtml.trim();
         const nextStrip = tmp.firstElementChild;
         if (nextStrip) {
           stripHost.replaceWith(nextStrip);
@@ -1826,7 +1802,7 @@ function renderDispatchAdvancedFields(): string {
 function renderDispatchView(): string {
   const presets = state.config?.presets || [];
   const f = state.dispatchForm;
-  const activePreset = presets.find((p) => p.id === state.selectedPresetId) || presets[0];
+  const activePreset = presets.find((p) => p.id === state.dispatchForm.selectedPresetId) || presets[0];
 
   const reviewExtra =
     f.mode === 'review'
@@ -1871,7 +1847,7 @@ function renderDispatchView(): string {
     const presetPillsHtml = presets
       .map(
         (p) => `
-        <button type="button" class="preset-pill" aria-pressed="${state.selectedPresetId === p.id ? 'true' : 'false'}" data-preset="${esc(p.id)}">
+        <button type="button" class="preset-pill" aria-pressed="${state.dispatchForm.selectedPresetId === p.id ? 'true' : 'false'}" data-preset="${esc(p.id)}">
           ${esc(p.name)}
         </button>
       `,
@@ -1917,7 +1893,7 @@ function renderDispatchView(): string {
   const presetsHtml = presets
     .map(
       (p) => `
-      <button type="button" class="preset-btn ${state.selectedPresetId === p.id ? 'active' : ''}" data-preset="${esc(p.id)}">
+      <button type="button" class="preset-btn ${state.dispatchForm.selectedPresetId === p.id ? 'active' : ''}" data-preset="${esc(p.id)}">
         <div class="preset-name">${esc(p.name)}</div>
         <div class="preset-desc">${esc(p.description)}</div>
       </button>
@@ -2083,15 +2059,14 @@ function buildExecSummaryStripHtml(selected: JobItem): string {
     .filter(Boolean)
     .join('');
 
-  const parentThreadId = String(selected.parentThreadId || '').trim();
-  const visible = getFilteredJobs();
-  const parentJob = parentThreadId ? visible.find((j) => j.threadId === parentThreadId) : null;
-  const lineageHtml = parentThreadId
-    ? `<button type="button" class="lineage-chip" data-jump-parent-thread="${esc(parentThreadId)}" title="${
-        parentJob
-          ? `点击跳转到父任务 ${parentJob.id}（${parentThreadId}）`
-          : `点击复制父线程 ID：${parentThreadId}`
-      }">${renderIcon('gitBranch', 'ico-xs')} 分叉自 ${esc(parentJob ? parentJob.id.slice(-8) : parentThreadId.slice(0, 10))}</button>`
+  const parentThreadId = selected.parentThreadId?.trim() || '';
+  const parentJobId = selected.parentJobId?.trim() || '';
+  const parentJob = findParentJob(getFilteredJobs(), selected);
+  const title = parentJob
+    ? `点击跳转到父任务 ${parentJob.id}（${parentThreadId}）`
+    : parentThreadId ? `点击复制父线程 ID：${parentThreadId}` : `点击复制父任务 ID：${parentJobId}`;
+  const lineageHtml = parentJobId || parentThreadId
+    ? `<button type="button" class="lineage-chip" data-jump-parent-thread="${esc(parentThreadId)}" data-jump-parent-job="${esc(parentJobId)}" title="${esc(title)}">${renderIcon('gitBranch', 'ico-xs')} 分叉自 ${esc((parentJob?.id || parentJobId).slice(-8) || parentThreadId.slice(0, 10))}</button>`
     : '';
 
   return `
@@ -2112,192 +2087,19 @@ function buildExecSummaryStripHtml(selected: JobItem): string {
 }
 
 /**
- * 识别结构化结果契约类型（优先使用显式 schemaPreset，缺省时按特征字段安全推断）
- * @param selected 当前选中的任务
- * @returns 识别出的契约类型名
- */
-function detectStructuredPreset(selected: JobItem): 'review-findings' | 'code-change' | 'research-brief' | 'custom' {
-  const preset = String(selected.schemaPreset || '').trim();
-  if (preset === 'review-findings' || preset === 'code-change' || preset === 'research-brief') {
-    return preset;
-  }
-  const val = selected.structuredResult;
-  if (!val || typeof val !== 'object' || Array.isArray(val)) return 'custom';
-  const rec = val as Record<string, unknown>;
-  if ('overallVerdict' in rec && Array.isArray(rec.findings)) return 'review-findings';
-  if ('applied' in rec && Array.isArray(rec.modifiedAreas)) return 'code-change';
-  if ('conclusion' in rec && Array.isArray(rec.evidenceFiles)) return 'research-brief';
-  return 'custom';
-}
-
-/**
- * 渲染内置结构化契约专用卡片视图（支持 review-findings / code-change / research-brief 及原始 JSON 切换）
- * @param selected 当前选中的任务
- * @returns 结构化输出区块 HTML
- */
-function renderStructuredResultSection(selected: JobItem): string {
-  if (!selected.structuredResult) {
-    return selected.schemaError
-      ? `<div class="warn-banner" style="margin-top:10px;"><strong>结构化契约解析警告：</strong>${esc(selected.schemaError)}</div>`
-      : '';
-  }
-
-  const presetKind = detectStructuredPreset(selected);
-  const showRaw = presetKind === 'custom' || state.structuredRawModes.has(selected.id);
-  const rawJsonHtml = renderCappedTextBlock(
-    JSON.stringify(selected.structuredResult, null, 2),
-    `${selected.id}:structured`,
-    'doctor-box',
-    'box-structured-result',
-    'margin-top:6px;',
-  );
-
-  let cardBodyHtml = rawJsonHtml;
-
-  if (!showRaw && selected.structuredResult && typeof selected.structuredResult === 'object') {
-    const data = selected.structuredResult as Record<string, unknown>;
-
-    if (presetKind === 'review-findings') {
-      const verdict = String(data.overallVerdict || 'unknown').trim();
-      const verdictLower = verdict.toLowerCase();
-      const verdictCls =
-        verdictLower === 'pass'
-          ? 'badge-completed'
-          : verdictLower.includes('high') || verdictLower.includes('fail') || verdictLower.includes('reject')
-            ? 'badge-failed'
-            : 'badge-warn';
-      const summary = String(data.summary || '').trim();
-      const findings = Array.isArray(data.findings) ? data.findings : [];
-
-      const findingsHtml =
-        findings.length > 0
-          ? `<div class="finding-list">
-              ${findings
-                .map((item) => {
-                  const f = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-                  const sev = String(f.severity || 'low').trim().toLowerCase();
-                  const sevCls = sev === 'high' ? 'badge-failed' : sev === 'medium' ? 'badge-warn' : 'badge-muted';
-                  const file = String(f.file || '').trim();
-                  const line = Number(f.line) || 0;
-                  const fileLabel = file ? `${formatRelativeFileLabel(file, selected.cwd)}${line > 0 ? `:${line}` : ''}` : '';
-                  const issue = String(f.issue || '').trim();
-                  const suggestion = String(f.suggestion || '').trim();
-                  return `
-                    <div class="finding-card severity-${esc(sev)}">
-                      <div class="finding-head">
-                        <span class="badge ${sevCls}">${esc(sev.toUpperCase())}</span>
-                        ${
-                          file
-                            ? `<button type="button" class="finding-file-btn" data-open-file="${esc(file)}" title="${esc(file)}${line > 0 ? ` 第 ${line} 行` : ''}">${esc(fileLabel)}</button>`
-                            : ''
-                        }
-                      </div>
-                      ${issue ? `<div class="finding-issue">${esc(issue)}</div>` : ''}
-                      ${suggestion ? `<div class="finding-suggestion"><strong>建议：</strong>${esc(suggestion)}</div>` : ''}
-                    </div>
-                  `;
-                })
-                .join('')}
-            </div>`
-          : `<div class="structured-empty">${renderIcon('checkCircle', 'ico-sm')} 未发现阻塞性问题</div>`;
-
-      cardBodyHtml = `
-        <div class="structured-card">
-          <div class="structured-verdict-row">
-            <span class="badge ${verdictCls}">${esc(verdict)}</span>
-            <span class="structured-count tabular">共 ${findings.length} 条发现</span>
-          </div>
-          ${summary ? `<div class="structured-summary">${esc(summary)}</div>` : ''}
-          ${findingsHtml}
-        </div>
-      `;
-    } else if (presetKind === 'code-change') {
-      const applied = Boolean(data.applied);
-      const summary = String(data.summary || '').trim();
-      const modifiedAreas = Array.isArray(data.modifiedAreas) ? data.modifiedAreas.map(String).filter(Boolean) : [];
-      const verifyCmds = Array.isArray(data.verificationCommands) ? data.verificationCommands.map(String).filter(Boolean) : [];
-      const risks = Array.isArray(data.risks) ? data.risks.map(String).filter(Boolean) : [];
-
-      cardBodyHtml = `
-        <div class="structured-card">
-          <div class="structured-verdict-row">
-            <span class="badge ${applied ? 'badge-completed' : 'badge-warn'}">${applied ? '已落盘修改' : '尚未落盘'}</span>
-            <span class="structured-count tabular">${modifiedAreas.length} 处改动 · ${risks.length} 项风险</span>
-          </div>
-          ${summary ? `<div class="structured-summary">${esc(summary)}</div>` : ''}
-          ${
-            modifiedAreas.length > 0
-              ? `<div class="structured-subblock"><div class="structured-sublabel">涉及区域</div><ul class="structured-list">${modifiedAreas.map((a) => `<li>${esc(a)}</li>`).join('')}</ul></div>`
-              : ''
-          }
-          ${
-            verifyCmds.length > 0
-              ? `<div class="structured-subblock"><div class="structured-sublabel">验证命令</div><div class="structured-cmd-list">${verifyCmds.map((c) => `<code>${esc(c)}</code>`).join('')}</div></div>`
-              : ''
-          }
-          ${
-            risks.length > 0
-              ? `<div class="structured-subblock"><div class="structured-sublabel">遗留风险</div><ul class="structured-list structured-list-warn">${risks.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></div>`
-              : ''
-          }
-        </div>
-      `;
-    } else if (presetKind === 'research-brief') {
-      const conclusion = String(data.conclusion || '').trim();
-      const evidenceFiles = Array.isArray(data.evidenceFiles) ? data.evidenceFiles.map(String).filter(Boolean) : [];
-      const openQuestions = Array.isArray(data.openQuestions) ? data.openQuestions.map(String).filter(Boolean) : [];
-
-      cardBodyHtml = `
-        <div class="structured-card">
-          ${conclusion ? `<div class="structured-summary">${esc(conclusion)}</div>` : ''}
-          ${
-            evidenceFiles.length > 0
-              ? `<div class="structured-subblock"><div class="structured-sublabel">关键证据文件</div><div class="file-chips">${evidenceFiles.map((fp) => `<button type="button" class="file-chip" data-open-file="${esc(fp)}" title="${esc(fp)}">${esc(formatRelativeFileLabel(fp, selected.cwd))}</button>`).join('')}</div></div>`
-              : ''
-          }
-          ${
-            openQuestions.length > 0
-              ? `<div class="structured-subblock"><div class="structured-sublabel">待确认问题</div><ul class="structured-list">${openQuestions.map((q) => `<li>${esc(q)}</li>`).join('')}</ul></div>`
-              : ''
-          }
-        </div>
-      `;
-    }
-  }
-
-  const modeToggleHtml =
-    presetKind !== 'custom'
-      ? `<div class="structured-mode-group" role="group" aria-label="结构化输出视图模式">
-          <button type="button" data-structured-mode="card" data-structured-job="${esc(selected.id)}" aria-pressed="${!showRaw}">卡片</button>
-          <button type="button" data-structured-mode="raw" data-structured-job="${esc(selected.id)}" aria-pressed="${showRaw}">JSON</button>
-        </div>`
-      : '';
-
-  return `
-    <div class="structured-section">
-      <div class="structured-section-head">
-        <span>结构化契约输出 · ${esc(selected.schemaPreset || presetKind)}</span>
-        ${modeToggleHtml}
-      </div>
-      ${cardBodyHtml}
-    </div>
-  `;
-}
-
-/**
  * 生成任务详情中时间线下方动态区块 HTML（纠偏条、改动文件、Diff 统计、告警、错误、结构化输出、最终汇报与返工/分叉区）
  * @param selected 当前选中的任务
  * @returns 动态结果区块 HTML
  */
 function buildMonitorDynamicBodyHtml(selected: JobItem): string {
-  const canSteer = selected.status === 'running' && selected.engine === 'app-server';
-  const steerHtml = canSteer
+  // 能力由绑定事件时同步到按钮，轮次就绪不必替换用户正聚焦的输入框。
+  const steerHtml = selected.status === 'running' && selected.engine === 'app-server'
     ? `
       <div class="steer-bar">
-        <div class="steer-bar-label">${renderIcon('send', 'ico-xs')} 运行中纠偏（app-server 活跃轮次）</div>
+        <div class="steer-bar-label">${renderIcon('send', 'ico-xs')} 运行中纠偏（<span id="steer-readiness">轮次初始化中</span>）</div>
         <div class="steer-bar-row">
-          <input id="in-steer" type="text" value="${esc(state.steerInput)}" placeholder="追加纠偏指令，实时引导当前执行..." />
-          <button id="btn-steer-job" type="button" class="btn btn-primary btn-sm" ${state.steeringJobId === selected.id ? 'disabled' : ''}>
+          <input id="in-steer" type="text" placeholder="追加纠偏指令，实时引导当前执行..." />
+          <button id="btn-steer-job" type="button" class="btn btn-primary btn-sm" disabled>
             ${state.steeringJobId === selected.id ? '发送中...' : '发送纠偏'}
           </button>
         </div>
@@ -2324,6 +2126,7 @@ function buildMonitorDynamicBodyHtml(selected: JobItem): string {
 
   const diffStatHtml = selected.gitDiffStat
     ? `<div class="detail-subblock"><div class="detail-sublabel">真实 Git Diff 统计</div>${renderCappedTextBlock(
+        state.expandedTextBlocks,
         selected.gitDiffStat,
         `${selected.id}:diffStat`,
         'doctor-box',
@@ -2342,6 +2145,7 @@ function buildMonitorDynamicBodyHtml(selected: JobItem): string {
 
   const errorHtml = selected.error
     ? `<div class="detail-subblock"><div class="detail-sublabel detail-sublabel-err">错误信息</div>${renderCappedTextBlock(
+        state.expandedTextBlocks,
         selected.error,
         `${selected.id}:error`,
         'result-box',
@@ -2349,10 +2153,13 @@ function buildMonitorDynamicBodyHtml(selected: JobItem): string {
       )}</div>`
     : '';
 
-  const structuredHtml = renderStructuredResultSection(selected);
+  const structuredHtml = renderStructuredResultSection(
+    selected, state.structuredRawModes.has(selected.id), state.expandedTextBlocks,
+  );
 
   const lastMessageHtml = selected.lastMessage
     ? `<div class="detail-subblock"><div class="detail-sublabel">Codex 最终汇报</div>${renderCappedTextBlock(
+        state.expandedTextBlocks,
         selected.lastMessage,
         `${selected.id}:lastMessage`,
         'result-box',
@@ -2360,27 +2167,23 @@ function buildMonitorDynamicBodyHtml(selected: JobItem): string {
       )}</div>`
     : '';
 
-  const canFork = selected.status !== 'running' && !selected.ephemeral && Boolean(selected.threadId);
+  const canFollowUp = Boolean(followupThreadId(selected));
   const resumeHtml =
     selected.status !== 'running'
       ? `
       <div class="followup-section">
         ${
-          selected.ephemeral
-            ? `<div class="field-hint" style="margin-bottom:6px;">当前为临时会话（ephemeral），无法继续返工或分叉；如需后续迭代请新建持久任务。</div>`
+          !canFollowUp
+            ? `<div class="field-hint" style="margin-bottom:6px;">${selected.ephemeral ? '当前为临时会话（ephemeral）' : '当前任务缺少有效的线程 ID'}，无法返工或分叉，请新建持久任务。</div>`
             : `<div class="field">
                 <label for="in-resume">继续返工或从此分叉</label>
-                <textarea id="in-resume" style="min-height:60px;" placeholder="输入返工修改意见，或输入替代方案指令后点击「从此分叉」...">${esc(state.resumeInput)}</textarea>
+                <textarea id="in-resume" style="min-height:60px;" placeholder="输入返工修改意见，或输入替代方案指令后点击「从此分叉」..."></textarea>
               </div>`
         }
         <div class="btn-row">
+          <button id="btn-resume-job" type="button" class="btn btn-primary btn-sm" ${!canFollowUp || state.submitting ? 'disabled' : ''}>继续返工</button>
           ${
-            !selected.ephemeral
-              ? `<button id="btn-resume-job" type="button" class="btn btn-primary btn-sm" ${state.submitting ? 'disabled' : ''}>继续返工</button>`
-              : ''
-          }
-          ${
-            canFork
+            canFollowUp
               ? `<button id="btn-fork-job" type="button" class="btn btn-sm" ${state.submitting ? 'disabled' : ''} title="从当前持久会话派生独立分支线程探索替代方案">${renderIcon('gitBranch', 'ico-xs')} 从此分叉</button>`
               : ''
           }
@@ -2603,6 +2406,9 @@ function renderPaneJobSwitcher(
   const runningCount = filteredJobs.filter((j) => j.status === 'running').length;
   const unboundCount = state.paneScopeMeta?.unboundTotalCount ?? state.paneScopeMeta?.unboundJobs.length ?? 0;
   const isTempPane = state.activeConversationId.startsWith('pane_');
+  // 临时侧栏认领最后一条任务后，仍需保留切换到已有主对话的入口。
+  const canAttach = isTempPane && Boolean(state.paneScopeMeta?.conversations.length);
+  const showScopeDrawer = unboundCount > 0 || canAttach;
   const currentTitle =
     selected.phase ||
     (selected.prompt || '(代码审查)').replace(/\s+/g, ' ').trim().slice(0, 32);
@@ -2644,12 +2450,12 @@ function renderPaneJobSwitcher(
         <button id="btn-toggle-pane-jobs" type="button" class="pane-focus-trigger" aria-expanded="${state.paneJobListExpanded ? 'true' : 'false'}" ${filteredJobs.length <= 1 ? 'disabled' : ''}>
           <span class="status-dot status-dot-${esc(selected.status)}" aria-hidden="true"></span>
           <span class="pane-focus-title" title="${esc(currentTitle)}">${esc(currentTitle)}</span>
-          <span class="pane-focus-count tabular">${esc(countText)}</span>
+          <span class="pane-focus-count tabular" title="${esc(countText)}">${esc(countText)}</span>
           ${filteredJobs.length > 1 ? renderIcon(state.paneJobListExpanded ? 'chevronUp' : 'chevronDown', 'ico-xs') : ''}
         </button>
         ${
-          unboundCount > 0
-            ? `<button id="btn-toggle-scope-drawer" type="button" class="btn btn-sm btn-subtle-warn" aria-expanded="${state.paneScopeDrawerOpen ? 'true' : 'false'}" title="查看并认领未归属任务">未归属 ${unboundCount}</button>`
+          showScopeDrawer
+            ? `<button id="btn-toggle-scope-drawer" type="button" class="btn btn-sm btn-subtle-warn" aria-expanded="${state.paneScopeDrawerOpen ? 'true' : 'false'}" title="${canAttach ? '查看任务归属或关联已有对话' : '查看并认领未归属任务'}">${unboundCount > 0 ? `未归属 ${esc(unboundCount)}` : '关联已有对话'}</button>`
             : ''
         }
         <button id="btn-refresh-jobs" type="button" class="btn btn-sm" title="刷新当前会话任务">刷新</button>
@@ -2661,12 +2467,64 @@ function renderPaneJobSwitcher(
           : ''
       }
       ${
-        state.paneScopeDrawerOpen && unboundCount > 0
-          ? `<div class="pane-scope-drawer">${renderScopeRecoveryBlocksHtml(isTempPane)}</div>`
+        state.paneScopeDrawerOpen && showScopeDrawer
+          ? `<div class="pane-scope-drawer" data-scroll-key="pane-scope-drawer">${renderScopeRecoveryBlocksHtml(isTempPane)}</div>`
           : ''
       }
     </div>
   `;
+}
+
+/**
+ * 为选中任务 selected 生成元数据折叠区，供首屏和轮询共用。
+ * @returns 包含指令、线程与纠偏状态的 HTML
+ */
+function renderJobMetadata(selected: JobItem): string {
+  const promptPreview = String(selected.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 48);
+  const skillsHtml =
+    selected.skills && selected.skills.length > 0
+      ? `<div class="skill-chip-row" style="margin-top:6px;">${selected.skills.map((s) => `<span class="skill-chip">$${esc(s)}</span>`).join('')}</div>`
+      : '';
+  const rulesHtml = renderJobRulesBadges(selected.rulesMeta);
+  return `
+    <details id="details-prompt" class="meta-drawer" ${state.promptDetailsOpen ? 'open' : ''}>
+      <summary class="meta-drawer-summary">
+        <span class="meta-drawer-label">${selected.source === 'model' ? '主模型指令与运行详情' : '任务指令与运行详情'}</span>
+        ${promptPreview ? `<span class="meta-drawer-preview">${esc(promptPreview)}</span>` : ''}
+      </summary>
+      <div class="meta-drawer-body">
+        <div class="meta-kv-grid">
+          <span class="meta-kv-label">目录</span><span class="meta-kv-val" title="${esc(selected.cwd)}">${esc(selected.cwd)}</span>
+          ${selected.threadId ? `<span class="meta-kv-label">Thread</span><span class="meta-kv-val tabular">${esc(selected.threadId)}</span>` : ''}
+          ${selected.turnId ? `<span class="meta-kv-label">Turn</span><span class="meta-kv-val tabular">${esc(selected.turnId)}</span>` : ''}
+          ${selected.status === 'running' && selected.engine === 'app-server' ? `<span class="meta-kv-label">纠偏</span><span class="meta-kv-val">${canSteerJob(selected) ? '可用' : '轮次初始化中'}</span>` : ''}
+          ${selected.parentJobId ? `<span class="meta-kv-label">父任务</span><span class="meta-kv-val tabular">${esc(selected.parentJobId)}</span>` : ''}
+          ${selected.parentThreadId ? `<span class="meta-kv-label">父线程</span><span class="meta-kv-val tabular">${esc(selected.parentThreadId)}</span>` : ''}
+        </div>
+        ${skillsHtml}
+        ${rulesHtml}
+        ${
+          selected.prompt
+            ? `<div style="margin-top:6px;">${renderCappedTextBlock(
+                state.expandedTextBlocks,
+                selected.prompt,
+                `${selected.id}:prompt`,
+                'result-box',
+                'box-prompt',
+                'max-height:140px;',
+              )}</div>`
+            : ''
+        }
+      </div>
+    </details>
+  `;
+}
+
+/** 在行内输入失焦时应用最新快照，不等待下一次轮询或依赖服务端再次改变签名。 */
+function flushMonitorRefresh(): void {
+  if (!state.pendingMonitorRefresh) return;
+  state.pendingMonitorRefresh = false;
+  if (!patchMonitorInPlace()) render();
 }
 
 /**
@@ -2684,7 +2542,48 @@ function patchMonitorInPlace(): boolean {
 
   const filteredJobs = getFilteredJobs();
   const selected = filteredJobs.find((j) => j.id === state.selectedJobId) || filteredJobs[0] || null;
-  if (!selected) return false;
+  if (!selected || state.lastRenderedJobId !== selected.id) return false;
+
+  // 全局筛选与队列标题共用分组信息，分组或条数改变时一起重建。
+  if (!isConversationPane() && JSON.stringify(getProjectOptions()) !== state.lastProjectOptions) return false;
+  let rebind = false;
+  const metadata = renderJobMetadata(selected);
+  if (metadata !== state.lastMetaDrawerHtml) {
+    const drawer = document.getElementById('details-prompt');
+    if (!drawer) return false;
+    const promptTop = drawer.querySelector('[data-scroll-key]')?.scrollTop || 0;
+    drawer.outerHTML = metadata;
+    const prompt = document.querySelector('#details-prompt [data-scroll-key]');
+    if (prompt) prompt.scrollTop = promptTop;
+    state.lastMetaDrawerHtml = metadata;
+    rebind = true;
+  }
+  if (isConversationPane()) {
+    const switcher = renderPaneJobSwitcher(filteredJobs, selected, '清空本对话');
+    if (switcher !== state.lastPaneSwitcherHtml) {
+      const wrap = document.querySelector('.pane-switcher-wrap');
+      if (!wrap) return false;
+      // 两个抽屉互斥，只需恢复当前展开的列表位置。
+      const drawerTop = wrap.querySelector('[data-scroll-key]')?.scrollTop || 0;
+      wrap.outerHTML = switcher;
+      const drawer = document.querySelector('.pane-switcher-wrap [data-scroll-key]');
+      if (drawer) drawer.scrollTop = drawerTop;
+      state.lastPaneSwitcherHtml = switcher;
+      rebind = true;
+    }
+  }
+  const statusStrip = renderStatusStrip();
+  if (statusStrip !== state.lastStatusStripHtml) {
+    const strip = document.querySelector('.status-strip-wrap');
+    if (!strip) return false;
+    // 保留展开状态条的滚动位置，避免窄侧栏轮询时跳回顶部
+    const stripScrollTop = strip.querySelector('.status-strip')?.scrollTop || 0;
+    strip.outerHTML = statusStrip;
+    const nextStripList = document.querySelector('.status-strip-wrap .status-strip');
+    if (nextStripList && stripScrollTop > 0) nextStripList.scrollTop = stripScrollTop;
+    state.lastStatusStripHtml = statusStrip;
+    rebind = true;
+  }
 
   // 1. 更新顶栏运行中任务计数徽章
   const runningCount = filteredJobs.filter((j) => j.status === 'running').length;
@@ -2721,6 +2620,8 @@ function patchMonitorInPlace(): boolean {
     (resumeEl && document.activeElement === resumeEl) ||
       (steerEl && document.activeElement === steerEl),
   );
+  // 聚焦时保留原节点及光标，不更新已渲染的签名。失焦时直接使用最新数据补刷。
+  state.pendingMonitorRefresh = isTypingInlineAction && nextDynamicHtml !== state.lastDynamicBodyHtml;
   if (nextDynamicHtml !== state.lastDynamicBodyHtml && !isTypingInlineAction) {
     const nestedScrolls = new Map<string, number>();
     dynamicBodyEl.querySelectorAll<HTMLElement>('[data-scroll-key]').forEach((el) => {
@@ -2748,7 +2649,9 @@ function patchMonitorInPlace(): boolean {
     }
   }
 
-  bindMonitorDetailActions(selected);
+  // 切换器、抽屉和状态条都含有独立的交互事件，替换后需重新绑定。
+  if (rebind) bindEvents();
+  else bindMonitorDetailActions(selected);
   return true;
 }
 
@@ -2758,7 +2661,7 @@ function patchMonitorInPlace(): boolean {
  */
 function renderMonitorView(): string {
   const inConvPane = isConversationPane();
-  const projectOptions = getProjectOptions();
+  const projectOptions = inConvPane ? [] : getProjectOptions();
   // 先校验当前选中的分组是否仍存在，再计算 filteredJobs，避免清空分组后当次渲染闪现空列表
   if (!inConvPane && state.selectedProjectKey !== 'ALL' && !projectOptions.some((o) => o.key === state.selectedProjectKey)) {
     state.selectedProjectKey = 'ALL';
@@ -2823,6 +2726,8 @@ function renderMonitorView(): string {
 
   const selected =
     filteredJobs.find((j) => j.id === state.selectedJobId) || filteredJobs[0] || null;
+  // 首包可能没有显式选中编号，后续提交与轮询要和实际显示的任务一致。
+  if (selected && !state.selectedJobId) state.selectedJobId = selected.id;
 
   const emptyScopeListHint = inConvPane
     ? '当前对话下暂无任务记录。'
@@ -2892,41 +2797,10 @@ function renderMonitorView(): string {
     `
     : '';
 
-  const promptPreview = String(selected.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 48);
-  const skillsHtml =
-    selected.skills && selected.skills.length > 0
-      ? `<div class="skill-chip-row" style="margin-top:6px;">${selected.skills.map((s) => `<span class="skill-chip">$${esc(s)}</span>`).join('')}</div>`
-      : '';
-  const rulesHtml = renderJobRulesBadges(selected.rulesMeta);
-  const metaDrawerHtml = `
-    <details id="details-prompt" class="meta-drawer" ${state.promptDetailsOpen ? 'open' : ''}>
-      <summary class="meta-drawer-summary">
-        <span class="meta-drawer-label">${selected.source === 'model' ? '主模型指令与运行详情' : '任务指令与运行详情'}</span>
-        ${promptPreview ? `<span class="meta-drawer-preview">${esc(promptPreview)}</span>` : ''}
-      </summary>
-      <div class="meta-drawer-body">
-        <div class="meta-kv-grid">
-          <span class="meta-kv-label">目录</span><span class="meta-kv-val" title="${esc(selected.cwd)}">${esc(selected.cwd)}</span>
-          ${selected.threadId ? `<span class="meta-kv-label">Thread</span><span class="meta-kv-val tabular">${esc(selected.threadId)}</span>` : ''}
-          ${selected.turnId ? `<span class="meta-kv-label">Turn</span><span class="meta-kv-val tabular">${esc(selected.turnId)}</span>` : ''}
-          ${selected.parentThreadId ? `<span class="meta-kv-label">父线程</span><span class="meta-kv-val tabular">${esc(selected.parentThreadId)}</span>` : ''}
-        </div>
-        ${skillsHtml}
-        ${rulesHtml}
-        ${
-          selected.prompt
-            ? `<div style="margin-top:6px;">${renderCappedTextBlock(
-                selected.prompt,
-                `${selected.id}:prompt`,
-                'result-box',
-                'box-prompt',
-                'max-height:140px;',
-              )}</div>`
-            : ''
-        }
-      </div>
-    </details>
-  `;
+  const metaDrawerHtml = renderJobMetadata(selected);
+  state.lastMetaDrawerHtml = metaDrawerHtml;
+  state.lastPaneSwitcherHtml = inConvPane ? renderPaneJobSwitcher(filteredJobs, selected, clearBtnLabel) : '';
+  state.lastProjectOptions = inConvPane ? '' : JSON.stringify(projectOptions);
 
   const detailCardHtml = `
       <div class="card pane-card monitor-pane">
@@ -2961,7 +2835,7 @@ function renderMonitorView(): string {
   if (inConvPane) {
     return `
       <div class="pane-monitor-wrap">
-        ${renderPaneJobSwitcher(filteredJobs, selected, clearBtnLabel)}
+        ${state.lastPaneSwitcherHtml}
         ${detailCardHtml}
       </div>
     `;
@@ -3325,6 +3199,7 @@ function render(): void {
 
   // 渲染前快照当前所有可滚动容器位置与指令折叠状态
   const prevWindowScrollY = window.scrollY;
+  const prevShellScroll = root.querySelector('.app-shell')?.scrollTop || 0;
   const scrollSnapshot = new Map<string, number>();
   root.querySelectorAll<HTMLElement>('[data-scroll-key]').forEach((el) => {
     const key = el.dataset.scrollKey;
@@ -3358,6 +3233,9 @@ function render(): void {
 
   const surfaceMode = isConversationPane() ? 'pane' : 'global';
 
+  // 全量渲染已经包含最新结果，旧输入框移除时不应再触发失焦补刷。
+  state.pendingMonitorRefresh = false;
+  state.lastStatusStripHtml = renderStatusStrip();
   root.innerHTML = `
     <div class="app-shell ${state.activeTab === 'monitor' ? 'is-monitor' : ''}" data-surface="${surfaceMode}">
       <header class="topbar">
@@ -3382,7 +3260,7 @@ function render(): void {
           </nav>
         </div>
       </header>
-      ${renderStatusStrip()}
+      ${state.lastStatusStripHtml}
       <main>${contentHtml}</main>
       <datalist id="codex-models-list">${modelsDatalist}</datalist>
     </div>
@@ -3401,6 +3279,8 @@ function render(): void {
       }
     });
     if (sameJob) {
+      const shell = root.querySelector('.app-shell');
+      if (shell) shell.scrollTop = prevShellScroll;
       window.scrollTo(0, prevWindowScrollY);
     }
   }
@@ -3410,7 +3290,7 @@ function render(): void {
 }
 
 /**
- * 绑定当前 DOM 中的交互事件与表单双向状态同步
+ * 为当前 DOM 绑定交互事件，并将表单输入同步到对应的会话草稿
  */
 function bindEvents(): void {
   const refreshUsageBtn = document.getElementById('btn-refresh-usage');
@@ -3527,25 +3407,27 @@ function bindEvents(): void {
     if (el) el.onchange = () => onChange(el.checked);
   };
 
-  bindInput('in-cwd', (v) => (state.dispatchForm.cwd = v));
-  bindInput('in-prompt', (v) => (state.dispatchForm.prompt = v));
-  bindInput('in-model', (v) => (state.dispatchForm.model = v));
+  // 保留本次渲染的表单引用，旧节点在切换时触发的 change 不能改写新会话。
+  const form = state.dispatchForm;
+  bindInput('in-cwd', (v) => (form.cwd = v));
+  bindInput('in-prompt', (v) => (form.prompt = v));
+  bindInput('in-model', (v) => (form.model = v));
   bindInput('in-effort', (v) => {
-    state.dispatchForm.reasoningEffort = normalizeReasoningEffort(v);
+    form.reasoningEffort = normalizeReasoningEffort(v);
   });
   bindInput('in-sandbox', (v) => {
-    state.dispatchForm.sandbox = v === 'read-only' ? 'read-only' : 'workspace-write';
+    form.sandbox = v === 'read-only' ? 'read-only' : 'workspace-write';
   });
-  bindInput('in-timeout', (v) => (state.dispatchForm.timeoutSec = Number(v) || 300));
+  bindInput('in-timeout', (v) => (form.timeoutSec = Number(v) || 300));
   bindInput('in-review-mode', (v) => {
-    state.dispatchForm.reviewMode = (v as 'uncommitted' | 'base' | 'commit') || 'uncommitted';
+    form.reviewMode = (v as 'uncommitted' | 'base' | 'commit') || 'uncommitted';
     render();
   });
-  bindInput('in-base-branch', (v) => (state.dispatchForm.baseBranch = v));
-  bindInput('in-commit-sha', (v) => (state.dispatchForm.commitSha = v));
-  bindInput('in-skill-picker', (v) => (state.dispatchForm.skillInput = v));
-  bindCheckbox('in-worktree', (c) => (state.dispatchForm.worktree = c));
-  bindCheckbox('in-skip-git', (c) => (state.dispatchForm.skipGitRepoCheck = c));
+  bindInput('in-base-branch', (v) => (form.baseBranch = v));
+  bindInput('in-commit-sha', (v) => (form.commitSha = v));
+  bindInput('in-skill-picker', (v) => (form.skillInput = v));
+  bindCheckbox('in-worktree', (c) => (form.worktree = c));
+  bindCheckbox('in-skip-git', (c) => (form.skipGitRepoCheck = c));
 
   const skillInputEl = document.getElementById('in-skill-picker') as HTMLInputElement | null;
   const skillDropdownEl = document.getElementById('skill-dropdown') as HTMLDivElement | null;
@@ -3564,7 +3446,7 @@ function bindEvents(): void {
       }
 
       const keyword = skillInputEl.value.trim().replace(/^[/\$]+/, '').toLowerCase();
-      const selectedSet = new Set(state.dispatchForm.skills.map((s) => s.toLowerCase()));
+      const selectedSet = new Set(form.skills.map((s) => s.toLowerCase()));
       currentFiltered = (state.availableSkills || [])
         .filter((s) => !selectedSet.has(s.name.toLowerCase()))
         .filter((s) => {
@@ -3616,7 +3498,7 @@ function bindEvents(): void {
 
     skillInputEl.onfocus = () => updateSkillDropdown(true);
     skillInputEl.oninput = () => {
-      state.dispatchForm.skillInput = skillInputEl.value;
+      form.skillInput = skillInputEl.value;
       activeIdx = 0;
       updateSkillDropdown(true);
     };
@@ -3653,7 +3535,7 @@ function bindEvents(): void {
   }
   const addSkillBtn = document.getElementById('btn-add-skill');
   if (addSkillBtn) {
-    addSkillBtn.onclick = () => addSkillToForm(state.dispatchForm.skillInput);
+    addSkillBtn.onclick = () => addSkillToForm(form.skillInput);
   }
   document.querySelectorAll<HTMLButtonElement>('[data-remove-skill]').forEach((btn) => {
     btn.onclick = () => removeSkillFromForm(btn.dataset.removeSkill || '');
@@ -3831,10 +3713,13 @@ function bindMonitorDetailActions(selectedJob: JobItem): void {
     };
   }
 
+  // 输入值独立于模板签名，避免每次打字都触发结果区替换并打断按钮点击。
+  const draft = jobDraft(selectedJob);
   const steerEl = document.getElementById('in-steer') as HTMLInputElement | null;
   if (steerEl) {
-    steerEl.oninput = () => (state.steerInput = steerEl.value);
-    steerEl.onchange = () => (state.steerInput = steerEl.value);
+    if (steerEl.value !== draft.steerInput) steerEl.value = draft.steerInput;
+    steerEl.oninput = steerEl.onchange = () => (draft.steerInput = steerEl.value);
+    steerEl.onblur = flushMonitorRefresh;
     steerEl.onkeydown = (ev) => {
       if (ev.key === 'Enter' && !ev.shiftKey) {
         ev.preventDefault();
@@ -3843,13 +3728,21 @@ function bindMonitorDetailActions(selectedJob: JobItem): void {
     };
   }
 
-  const steerBtn = document.getElementById('btn-steer-job');
-  if (steerBtn) steerBtn.onclick = () => void submitSteerTask(selectedJob);
+  const steerBtn = document.getElementById('btn-steer-job') as HTMLButtonElement | null;
+  if (steerBtn) {
+    // 聚焦时动态区暂缓重建，但按钮和回车入口必须立即服从最新轮次状态。
+    const ready = canSteerJob(selectedJob);
+    steerBtn.disabled = !ready || state.steeringJobId === selectedJob.id;
+    const hint = document.getElementById('steer-readiness');
+    if (hint) hint.textContent = ready ? 'app-server 活跃轮次' : '轮次初始化中';
+    steerBtn.onclick = () => void submitSteerTask(selectedJob);
+  }
 
   const resumeEl = document.getElementById('in-resume') as HTMLTextAreaElement | null;
   if (resumeEl) {
-    resumeEl.oninput = () => (state.resumeInput = resumeEl.value);
-    resumeEl.onchange = () => (state.resumeInput = resumeEl.value);
+    if (resumeEl.value !== draft.resumeInput) resumeEl.value = draft.resumeInput;
+    resumeEl.oninput = resumeEl.onchange = () => (draft.resumeInput = resumeEl.value);
+    resumeEl.onblur = flushMonitorRefresh;
   }
 
   const resumeBtn = document.getElementById('btn-resume-job');
@@ -3862,7 +3755,7 @@ function bindMonitorDetailActions(selectedJob: JobItem): void {
   if (sendReviewBtn) sendReviewBtn.onclick = () => void sendToMainAgentForReview(selectedJob);
 
   document.querySelectorAll<HTMLButtonElement>('[data-jump-parent-thread]').forEach((btn) => {
-    btn.onclick = () => void jumpToParentJob(btn.dataset.jumpParentThread || '');
+    btn.onclick = () => void jumpToParentJob(selectedJob);
   });
 
   document.querySelectorAll<HTMLButtonElement>('[data-structured-mode]').forEach((btn) => {
@@ -3924,6 +3817,11 @@ async function bootstrap(): Promise<void> {
         };
       }
     ).structuredContent;
+    // 先清理旧会话，再用首包（包括空数组）建立基线，首轮轮询才能识别新增任务。
+    if (sc?.activeConversationId) {
+      bindConversationScope(sc.activeConversationId, sc.activeConversationTitle || '');
+      pendingExplicitJobId = '';
+    }
     if (sc?.codexProfile) {
       state.codexProfile = sc.codexProfile;
       state.lastProfileFetchAt = Date.now();
@@ -3940,19 +3838,14 @@ async function bootstrap(): Promise<void> {
     }
     if (Array.isArray(sc?.jobs)) {
       state.jobs = sc.jobs;
-      for (const item of state.jobs) {
-        state.knownConversationJobIds.add(item.id);
-      }
+      state.knownConversationJobIds = new Set(sc.jobs.map((item) => item.id));
       state.hasInitializedJobSet = true;
     }
     const explicitJob = sc?.explicitJobSelection === true && Boolean(sc?.selectedJobId);
     const matchedExplicitJob = explicitJob
       ? state.jobs.find((j) => j.id === sc.selectedJobId)
       : null;
-    if (sc?.activeConversationId) {
-      bindConversationScope(sc.activeConversationId, sc.activeConversationTitle || '');
-      pendingExplicitJobId = '';
-    } else if (explicitJob && !matchedExplicitJob?.conversationId) {
+    if (!sc?.activeConversationId && explicitJob && !matchedExplicitJob?.conversationId) {
       // 仅当调用方显式指定 jobId 且该任务本身无归属对话时，才绑定到当前侧边栏
       if (isConversationPane()) {
         addBoundJobId(sc.selectedJobId!);
@@ -3962,11 +3855,10 @@ async function bootstrap(): Promise<void> {
       }
     }
     if (sc?.config) {
+      const firstLoad = !state.config;
       state.config = sc.config;
+      syncDispatchDefaults(sc.config, firstLoad);
       syncSettingsForm(sc.config, false);
-      if (!state.dispatchForm.cwd) {
-        state.dispatchForm.cwd = state.activeProjectCwd || sc.config.defaultCwd || '';
-      }
       receivedInitialToolResult = true;
     }
     if (sc?.selectedJobId && (sc?.activeConversationId || explicitJob || !isConversationPane())) {
@@ -4043,7 +3935,9 @@ async function bootstrap(): Promise<void> {
     state.pollTimer = window.setTimeout(async () => {
       if (document.hidden) return;
       const activeTag = document.activeElement?.tagName || '';
-      if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag)) {
+      // 行内草稿已按任务隔离，聚焦期间仍要感知轮次就绪、终态和新任务。
+      const inline = document.activeElement?.matches('#in-steer, #in-resume');
+      if (inline || !['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag)) {
         await refreshDashboardState();
       }
       scheduleNextPoll();
