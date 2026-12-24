@@ -218,3 +218,90 @@ test('禁用、缺失文件、损坏的输入和磁盘 JSON 均静默放行', (t
   assert.deepEqual(invoke(dir, pre), {});
   assert.deepEqual(invoke(dir, stop), {});
 });
+
+test('自定义数据目录切换后，Hook 通过共享指针文件同步读取新目录真源并在恢复默认后切回', (t) => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-hook-base-'));
+  const customDir = path.join(os.tmpdir(), `bridge-hook-custom-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+  t.after(() => {
+    fs.rmSync(baseDir, { recursive: true, force: true });
+    fs.rmSync(customDir, { recursive: true, force: true });
+  });
+  fs.writeFileSync(path.join(baseDir, 'config.json'), '{}');
+
+  /** 仅提供 PLUGIN_DATA（模拟宿主运行 Hook 时的环境，不设置 CODEX_BRIDGE_DATA_DIR） */
+  function invokeWithPluginData(input) {
+    const result = spawnSync(process.execPath, ['hooks/codex-bridge-hook.mjs'], {
+      cwd: root,
+      env: { ...process.env, CODEX_BRIDGE_DATA_DIR: '', PLUGIN_DATA: baseDir },
+      input: JSON.stringify(input),
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true,
+    });
+    assert.equal(result.status, 0, result.stderr || result.error?.message);
+    assert.equal(result.stderr, '');
+    return JSON.parse(result.stdout);
+  }
+
+  // 1. 通过真实 MCP Server 调用 app_set_data_dir 切换到自定义目录
+  const switchResp = spawnSync(process.execPath, ['server/index.mjs', `--default-data-dir=${baseDir}`], {
+    cwd: root,
+    env: { ...process.env, CODEX_BRIDGE_DATA_DIR: '', PLUGIN_DATA: baseDir },
+    encoding: 'utf8',
+    timeout: 10000,
+    windowsHide: true,
+    input: `${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'app_set_data_dir', arguments: { target_dir: customDir, mode: 'migrate' } },
+    })}\n`,
+  });
+  assert.equal(switchResp.status, 0, switchResp.stderr);
+  const switchPayload = JSON.parse(switchResp.stdout).result;
+  assert.equal(switchPayload.isError, undefined);
+  assert.equal(switchPayload.structuredContent.storageInfo.activeDataDir, path.resolve(customDir));
+
+  // 2. 在新目录写入未读完成任务与运行中任务，旧目录保留空任务，验证 Hook 读取的是新目录而非旧目录
+  fs.writeFileSync(path.join(baseDir, 'jobs.json'), '[]');
+  const customStore = new JobStore(customDir);
+  const doneJob = customStore.createJob({ conversationId: 'conv-1' });
+  customStore.finishJob(doneJob.id, 'completed');
+  const runJob = customStore.createJob({ conversationId: 'conv-1' });
+
+  const preResp = invokeWithPluginData(pre);
+  assert.match(JSON.stringify(preResp), new RegExp(doneJob.id));
+  const stopResp = invokeWithPluginData(stop);
+  assert.equal(stopResp.decision, 'continue');
+  assert.ok(stopResp.reason.includes(runJob.id));
+  // 验证游标写入的是新目录的 hook-state.json
+  assert.ok(fs.existsSync(path.join(customDir, 'hook-state.json')));
+
+  // 3. 恢复默认目录后，Hook 同步回切到 baseDir
+  const resetResp = spawnSync(process.execPath, ['server/index.mjs', `--default-data-dir=${baseDir}`], {
+    cwd: root,
+    env: { ...process.env, CODEX_BRIDGE_DATA_DIR: '', PLUGIN_DATA: baseDir },
+    encoding: 'utf8',
+    timeout: 10000,
+    windowsHide: true,
+    input: `${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'app_set_data_dir', arguments: { reset: true, mode: 'switch' } },
+    })}\n`,
+  });
+  assert.equal(resetResp.status, 0, resetResp.stderr);
+  assert.deepEqual(invokeWithPluginData(pre), {});
+  assert.deepEqual(invokeWithPluginData(stop), {});
+
+  // 4. 指针指向不存在目录时 Hook 不报错且安全回退默认目录
+  fs.writeFileSync(
+    path.join(baseDir, 'storage-location.json'),
+    JSON.stringify({ version: 1, customDataDir: path.join(baseDir, 'missing-nonexistent-dir') }),
+  );
+  const baseStore = new JobStore(baseDir);
+  const fallbackJob = baseStore.createJob({ conversationId: 'conv-1' });
+  baseStore.finishJob(fallbackJob.id, 'failed');
+  assert.match(JSON.stringify(invokeWithPluginData(pre)), new RegExp(fallbackJob.id));
+});

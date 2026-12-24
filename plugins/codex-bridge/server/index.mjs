@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { ALLOWED_ENGINES, ALLOWED_REASONING_EFFORTS, ConfigStore, clampSyncWait } from './config-store.mjs';
+import { resolveDataDirState, switchStorageDataDir } from './data-dir.mjs';
 import { JobStore, normalizeWritePath } from './job-store.mjs';
 import { shutdownAppServer } from './app-server-client.mjs';
 import { executeCodexTask, forkCodexTask, resolveForkParent, steerCodexJob, rollbackCodexJob, runCodexDoctor } from './codex-runner.mjs';
@@ -20,31 +20,6 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 /** MCP App UI 资源 URI 与 MIME 类型（遵循 SEP-1865） */
 export const UI_RESOURCE_URI = 'ui://codex-bridge/app.html';
 export const UI_RESOURCE_MIME = 'text/html;profile=mcp-app';
-
-/**
- * 解析命令行中的 --data-dir 参数，空值时回退到 PLUGIN_DATA 环境变量或默认持久化目录
- * @param {string[]} argv 命令行参数数组
- * @param {NodeJS.ProcessEnv} [env=process.env] 环境变量对象
- * @returns {string} 数据目录绝对路径
- */
-function resolveDataDir(argv, env = process.env) {
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg.startsWith('--data-dir=')) {
-      const value = arg.slice('--data-dir='.length).trim();
-      // 外部目录注册时宿主可能把 ${PLUGIN_DATA} 展开为空字符串，必须跳过空值并回退
-      if (value) return path.resolve(value);
-    } else if (arg === '--data-dir' && argv[i + 1]) {
-      const value = argv[i + 1].trim();
-      if (value) return path.resolve(value);
-    }
-  }
-  const envDir = env.CODEX_BRIDGE_DATA_DIR?.trim() || String(env?.PLUGIN_DATA || '').trim();
-  if (envDir) {
-    return path.resolve(envDir);
-  }
-  return path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'codex-bridge');
-}
 
 /** 单文件 UI HTML 内存缓存（按路径与 mtime 校验，避免每次打开侧边栏重复从磁盘读取） */
 let cachedUiHtml = { path: '', mtimeMs: 0, content: '' };
@@ -75,9 +50,31 @@ function loadUiHtml() {
   }
 }
 
-const DATA_DIR = resolveDataDir(process.argv.slice(2));
-const configStore = new ConfigStore(DATA_DIR);
-const jobStore = new JobStore(DATA_DIR);
+let storageState = resolveDataDirState({
+  argv: process.argv.slice(2),
+  env: process.env,
+  allowCreate: true,
+  verifyWritable: true,
+});
+const configStore = new ConfigStore(storageState.activeDataDir);
+const jobStore = new JobStore(storageState.activeDataDir);
+
+/**
+ * 构造返回给前端展示的存储目录元信息快照
+ * @returns {object} 存储位置状态摘要
+ */
+function getPublicStorageInfo() {
+  return {
+    activeDataDir: storageState.activeDataDir,
+    defaultDataDir: storageState.defaultDataDir,
+    configuredCustomDir: storageState.configuredCustomDir,
+    isCustom: Boolean(storageState.isCustom),
+    locked: Boolean(storageState.locked),
+    lockSource: storageState.lockSource || '',
+    lockReason: storageState.lockReason || '',
+    fallbackWarning: storageState.fallbackWarning || '',
+  };
+}
 /** 启动互斥和运行中写入保护仅覆盖当前 MCP 服务实例，多个进程之间不共享锁。 */
 const startingWrites = new Map();
 const groupProperty = { type: 'string', description: '任务组标识，最多保留 80 个字符' };
@@ -433,7 +430,7 @@ const TOOLS = [
   {
     name: 'app_get_dashboard_state',
     title: '拉取指挥台状态（仅 UI）',
-    description: '供 MCP App 前端拉取当前配置、预设列表与任务状态（支持按会话过滤与摘要瘦身）。',
+    description: '供 MCP App 前端拉取当前配置、预设列表与任务状态（支持按会话过滤、摘要瘦身与按需分段补充）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -444,9 +441,20 @@ const TOOLS = [
           description: '可选：侧边栏已绑定的任务 ID 列表',
         },
         selected_job_id: { type: 'string', description: '可选：当前选中的任务 ID（摘要模式下仅对该任务返回完整详情）' },
+        cwd: { type: 'string', description: '可选：当前项目目录（用于在 include_skills 为 true 时扫描项目级技能）' },
         summary_only: { type: 'boolean', description: '可选：对非选中任务裁剪大文本与时间线以减小 IPC 载荷' },
+        include_selected_detail: {
+          type: 'boolean',
+          description: '可选：summary_only 为 true 时是否保留选中任务的完整详情（默认 true；首屏列表拉取可传 false 全量摘要）',
+        },
+        include_jobs: { type: 'boolean', description: '可选：是否附带任务列表（默认 true；仅补拉技能或档案时可传 false）' },
         include_skills: { type: 'boolean', description: '可选：是否附带本机可用技能列表（默认 true）' },
         include_profile: { type: 'boolean', description: '可选：是否附带 codexProfile（默认 true）' },
+        profile_mode: {
+          type: 'string',
+          enum: ['fast', 'full'],
+          description: '可选：codexProfile 读取模式，fast 跳过冷启动 .jsonl 扫盘，默认 full',
+        },
       },
     },
     _meta: {
@@ -463,6 +471,30 @@ const TOOLS = [
         config: { type: 'object', description: '待保存的配置补丁对象' },
       },
       required: ['config'],
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  {
+    name: 'app_set_data_dir',
+    title: '设置插件数据存储目录（仅 UI）',
+    description: '自定义或恢复默认插件数据存储目录，支持安全迁移存量配置与任务历史，并同步更新引导指针。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target_dir: { type: 'string', description: '目标存储目录绝对路径（reset 为 true 时可省略）' },
+        reset: { type: 'boolean', description: '为 true 时恢复到默认插件数据目录' },
+        mode: {
+          type: 'string',
+          enum: ['migrate', 'switch'],
+          description: 'migrate 复制当前数据并切换（默认）；switch 直接使用目标目录已有数据或初始化新目录',
+        },
+        overwrite: {
+          type: 'boolean',
+          description: '目标目录已存在 config.json 或 jobs.json 时是否显式允许覆盖迁移（默认 false）',
+        },
+      },
     },
     _meta: {
       ui: { visibility: ['app'] },
@@ -940,13 +972,14 @@ async function handleToolCall(name, args = {}) {
       case 'open_codex_console': {
         const config = configStore.getConfig();
         let jobs = jobStore.listJobs(50);
-        const codexProfile = readCodexProfile();
+        // 首包采用快速档案模式，跳过冷启动 .jsonl 扫盘，将首包耗时控制在毫秒级
+        const codexProfile = readCodexProfile(undefined, { includeLocalUsage: false });
         const explicitConvId = String(args.conversation_id || '').trim();
         const explicitConvTitle = String(args.conversation_title || '').trim();
         const requestedId = String(args.jobId || '').trim();
         const requestedJob = jobs.find((job) => job.id === requestedId);
         const owner = String(requestedJob?.conversationId || '').trim();
-        // 先检查归属，避免其他对话的任务参与目录、技能和标题推断。
+        // 先检查归属，避免其他对话的任务参与目录、标题和选中项推断。
         if (requestedJob && explicitConvId && !owner) {
           jobStore.bindJobConversation(requestedId, explicitConvId, explicitConvTitle);
           jobs = jobStore.listJobs(50);
@@ -960,25 +993,26 @@ async function handleToolCall(name, args = {}) {
         const selectedJob = targetJob || (activeConversationId ? scopedJobs[0] : null);
         const selectedJobId = selectedJob?.id || '';
         const activeProjectCwd = String(args.cwd || '').trim() || selectedJob?.cwd || '';
-        const availableSkills = getDashboardSkills(activeProjectCwd || config.defaultCwd || '');
         const activeConversationTitle = explicitConvTitle || selectedJob?.conversationTitle || '';
         const scopedRunningCount = scopedJobs.filter((j) => j.status === 'running').length;
-        // 仅当队列超过 8 条时对非选中任务做摘要瘦身；小队列直接返回完整详情，避免监工页切换任务二次请求
-        const lightJobs =
-          scopedJobs.length > 8
-            ? scopedJobs.map((j) => (j.id === selectedJobId ? j : summarizeJobForList(j)))
-            : scopedJobs;
+        const focusTab =
+          args.focusTab ||
+          (activeConversationId && scopedRunningCount > 0 ? 'monitor' : 'dispatch');
+        // 首包始终对非选中任务做摘要瘦身；仅在直接定位监控详情或显式指定 jobId 时保留该条完整数据
+        const detailJobId = focusTab === 'monitor' || Boolean(targetJob) ? selectedJobId : '';
+        const lightJobs = scopedJobs.map((j) => (j.id === detailJobId ? j : summarizeJobForList(j)));
         const payload = {
-          focusTab:
-            args.focusTab ||
-            (activeConversationId && scopedRunningCount > 0 ? 'monitor' : 'dispatch'),
+          focusTab,
           selectedJobId,
           explicitJobSelection: Boolean(targetJob),
           activeProjectCwd,
           activeConversationId,
           activeConversationTitle,
-          availableSkills,
+          // 首包不再同步扫描技能目录（省去 ~170ms I/O），改由前端在首帧后按 activeProjectCwd 异步补拉
+          skillsLoaded: false,
           config,
+          storageInfo: getPublicStorageInfo(),
+          runningJobsCount: jobStore.countRunningJobs(),
           jobs: lightJobs,
           ...(activeConversationId ? { paneScopeMeta: buildPaneScopeMeta(jobs, activeConversationId) } : {}),
           codexProfile,
@@ -1274,8 +1308,10 @@ async function handleToolCall(name, args = {}) {
 
       case 'app_get_dashboard_state': {
         const config = configStore.getConfig();
-        const allJobs = jobStore.listJobs(50);
-        let jobs = allJobs;
+        const includeJobs = args.include_jobs !== false;
+        const includeSkills = args.include_skills !== false;
+        const includeProfile = args.include_profile !== false;
+        const profileMode = args.profile_mode === 'fast' ? 'fast' : 'full';
 
         const convId = String(args.conversation_id || '').trim();
         const boundIds = new Set(
@@ -1284,32 +1320,62 @@ async function handleToolCall(name, args = {}) {
             : [],
         );
         const isScopedPane = Boolean(convId) || boundIds.size > 0;
-        if (isScopedPane) {
-          jobs = jobs.filter((j) => {
-            const jobConv = String(j.conversationId || '').trim();
-            const matchConv = Boolean(convId) && jobConv === convId;
-            // bound_job_ids 仅允许放行未归属任务或同对话任务，严禁穿透返回已归属其他对话的任务
-            const matchBound = boundIds.has(j.id) && (!jobConv || (Boolean(convId) && jobConv === convId));
-            return matchConv || matchBound;
-          });
+
+        let jobs;
+        let paneScopeMeta;
+        let scopedSkillFallbackCwd = '';
+        if (includeJobs || (includeSkills && !String(args.cwd || '').trim() && isScopedPane)) {
+          const allJobs = jobStore.listJobs(50);
+          let scoped = allJobs;
+          if (isScopedPane) {
+            scoped = scoped.filter((j) => {
+              const jobConv = String(j.conversationId || '').trim();
+              const matchConv = Boolean(convId) && jobConv === convId;
+              // bound_job_ids 仅允许放行未归属任务或同对话任务，严禁穿透返回已归属其他对话的任务
+              const matchBound = boundIds.has(j.id) && (!jobConv || (Boolean(convId) && jobConv === convId));
+              return matchConv || matchBound;
+            });
+            if (includeJobs) {
+              paneScopeMeta = buildPaneScopeMeta(allJobs, convId);
+            }
+          }
+          scopedSkillFallbackCwd = scoped[0]?.cwd || '';
+
+          if (includeJobs) {
+            if (args.summary_only === true && scoped.length > 0) {
+              const includeSelectedDetail = args.include_selected_detail !== false;
+              const requestedId = String(args.selected_job_id || '').trim();
+              const detailId = !includeSelectedDetail
+                ? ''
+                : requestedId && scoped.some((j) => j.id === requestedId)
+                  ? requestedId
+                  : requestedId
+                    ? ''
+                    : scoped[0].id;
+              jobs = scoped.map((j) => (j.id === detailId ? j : summarizeJobForList(j)));
+            } else {
+              jobs = scoped;
+            }
+          }
         }
 
-        if (args.summary_only === true && jobs.length > 0) {
-          const requestedId = String(args.selected_job_id || '').trim();
-          const detailId =
-            requestedId && jobs.some((j) => j.id === requestedId) ? requestedId : jobs[0].id;
-          jobs = jobs.map((j) => (j.id === detailId ? j : summarizeJobForList(j)));
-        }
+        const skillScanCwd =
+          String(args.cwd || '').trim() ||
+          (isScopedPane ? scopedSkillFallbackCwd : '') ||
+          config.defaultCwd ||
+          '';
 
-        const includeSkills = args.include_skills !== false;
-        const includeProfile = args.include_profile !== false;
         const state = {
           config,
-          jobs,
-          ...(isScopedPane ? { paneScopeMeta: buildPaneScopeMeta(allJobs, convId) } : {}),
+          storageInfo: getPublicStorageInfo(),
+          runningJobsCount: jobStore.countRunningJobs(),
+          ...(includeJobs ? { jobs } : {}),
+          ...(paneScopeMeta ? { paneScopeMeta } : {}),
           activeProjectCwd: '',
-          ...(includeSkills ? { availableSkills: getDashboardSkills(config.defaultCwd || '') } : {}),
-          ...(includeProfile ? { codexProfile: readCodexProfile() } : {}),
+          ...(includeSkills ? { availableSkills: getDashboardSkills(skillScanCwd) } : {}),
+          ...(includeProfile
+            ? { codexProfile: readCodexProfile(undefined, { includeLocalUsage: profileMode !== 'fast' }) }
+            : {}),
           serverTime: new Date().toISOString(),
         };
         return toolResult('ok', state);
@@ -1342,6 +1408,57 @@ async function handleToolCall(name, args = {}) {
       case 'app_save_config': {
         const saved = configStore.saveConfig(args.config);
         return toolResult('配置已保存', { config: saved });
+      }
+
+      case 'app_set_data_dir': {
+        const runningCount = jobStore.countRunningJobs();
+        if (startingWrites.size > 0 || jobStore.hasRunningJobs()) {
+          const msg = `当前存在 ${Math.max(1, runningCount)} 个运行中的任务，请等待任务结束或先取消任务后再切换插件数据目录。`;
+          return toolResult(
+            msg,
+            {
+              error: 'ACTIVE_JOBS_RUNNING',
+              runningCount: Math.max(1, runningCount),
+              storageInfo: getPublicStorageInfo(),
+            },
+            true,
+          );
+        }
+
+        const switchRes = switchStorageDataDir({
+          currentState: storageState,
+          targetDir: args.target_dir,
+          reset: args.reset === true,
+          mode: args.mode || 'migrate',
+          overwrite: args.overwrite === true,
+        });
+        if (!switchRes.ok) {
+          return toolResult(
+            switchRes.message,
+            {
+              error: switchRes.code,
+              targetDir: switchRes.targetDir || '',
+              existingFiles: switchRes.existingFiles || [],
+              storageInfo: getPublicStorageInfo(),
+            },
+            true,
+          );
+        }
+
+        if (switchRes.changed) {
+          storageState = switchRes.storageInfo;
+          configStore.reloadFromDir(storageState.activeDataDir);
+          jobStore.reloadFromDir(storageState.activeDataDir);
+          dashboardSkillsCache.clear();
+        }
+
+        return toolResult(switchRes.message, {
+          changed: switchRes.changed,
+          migratedFiles: switchRes.migratedFiles,
+          previousDataDir: switchRes.previousDataDir,
+          storageInfo: getPublicStorageInfo(),
+          config: configStore.getConfig(),
+        });
       }
 
       case 'app_delete_job': {

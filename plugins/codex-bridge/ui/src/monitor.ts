@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { CodexProfile, JobItem, PaneScopeMeta, PluginConfig } from './app';
+import type { CodexProfile, JobItem, PaneScopeMeta, PluginConfig, StorageInfo } from './app';
 
 /**
  * 创建面板内存草稿库。createForm 为首次进入的会话生成独立表单，返回按会话和任务取草稿的接口。
@@ -67,6 +67,8 @@ export function computeDashboardSignature(
   profile: CodexProfile | null,
   activeCwd: string,
   scopeMeta: PaneScopeMeta | null = null,
+  storageInfo: StorageInfo | null = null,
+  runningJobsCount = 0,
 ): string {
   // 摘要列表只有前 12 条未归属记录，完整元数据还包含总数、可清理数和关联对话。
   // 大段日志与汇报沿用服务端更新时间及长度，避免每轮复制全部正文。
@@ -78,7 +80,7 @@ export function computeDashboardSignature(
     j.slimRuntime, j.slimFallback, j.handoffToBackground, j.noChangesWarning, j.schemaPreset,
     j.schemaError, j.kind, j.source, j.prompt?.slice(0, 240), j.skills, j.rulesMeta,
   ]);
-  return JSON.stringify([activeCwd, config, profile, scopeMeta, jobSig]);
+  return JSON.stringify([activeCwd, config, profile, scopeMeta, storageInfo, runningJobsCount, jobSig]);
 }
 
 /**

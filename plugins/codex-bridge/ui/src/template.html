@@ -4,14 +4,47 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Codex 指挥台</title>
+    <script>
+      (function () {
+        try {
+          if (!document.documentElement.dataset.theme) {
+            var isDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+            document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+          }
+        } catch (_) {}
+      })();
+    </script>
     <style>
       /* __INLINE_CSS__ */
     </style>
   </head>
   <body>
     <div id="root">
-      <div style="display:flex;align-items:center;justify-content:center;min-height:100vh;color:var(--fg-2,#9aa4b8);font-size:13px;font-family:var(--font-ui,system-ui,sans-serif);">
-        正在加载 Codex 指挥台...
+      <div class="app-shell boot-shell" aria-busy="true">
+        <header class="topbar">
+          <div class="brand">
+            <span class="brand-mark boot-mark" aria-hidden="true">&gt;_</span>
+            <div>
+              <div class="brand-title">Codex 指挥台</div>
+              <div class="brand-sub">Antigravity × 本地 codex-cli 协同工作台</div>
+            </div>
+          </div>
+          <div class="topbar-actions">
+            <span class="badge badge-muted">正在连接工作台…</span>
+          </div>
+        </header>
+        <div class="boot-grid">
+          <div class="card boot-card">
+            <div class="skeleton-line skeleton-title"></div>
+            <div class="skeleton-line skeleton-body"></div>
+            <div class="skeleton-line skeleton-short"></div>
+          </div>
+          <div class="card boot-card">
+            <div class="skeleton-line skeleton-title"></div>
+            <div class="skeleton-line skeleton-body"></div>
+            <div class="skeleton-line skeleton-short"></div>
+          </div>
+        </div>
       </div>
     </div>
     <script type="module">

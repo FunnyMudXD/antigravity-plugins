@@ -292,6 +292,22 @@ export class ConfigStore {
   }
 
   /**
+   * 切换插件持久化数据目录并重新从新目录加载配置
+   * @param {string} nextDataDir 新的数据目录路径
+   * @returns {object} 重新加载后的完整配置
+   */
+  reloadFromDir(nextDataDir) {
+    const resolvedDir = String(nextDataDir || '').trim();
+    if (!resolvedDir) {
+      throw new Error('ConfigStore 切换目录需要非空的 nextDataDir');
+    }
+    this.dataDir = path.resolve(resolvedDir);
+    this.filePath = path.join(this.dataDir, 'config.json');
+    this.config = this.#loadFromDisk();
+    return this.getConfig();
+  }
+
+  /**
    * 更新配置并原子写入磁盘
    * @param {object} patch 需要更新的配置字段
    * @returns {object} 保存后的完整配置

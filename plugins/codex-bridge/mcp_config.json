@@ -4,7 +4,7 @@
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/server/index.mjs",
-        "--data-dir=${PLUGIN_DATA}"
+        "--default-data-dir=${PLUGIN_DATA}"
       ]
     }
   }

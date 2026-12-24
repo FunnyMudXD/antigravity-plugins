@@ -215,6 +215,17 @@ interface RateWindow {
   isExpired: boolean;
 }
 
+export interface StorageInfo {
+  activeDataDir: string;
+  defaultDataDir: string;
+  configuredCustomDir: string;
+  isCustom: boolean;
+  locked: boolean;
+  lockSource: '' | 'cli' | 'env';
+  lockReason: string;
+  fallbackWarning: string;
+}
+
 export interface CodexProfile {
   defaultModel: string;
   reasoningEffort: string;
@@ -237,6 +248,7 @@ export interface CodexProfile {
     secondary: RateWindow | null;
     resetCreditsCount?: number;
   } | null;
+  usagePending?: boolean;
 }
 
 type TabKey = 'dispatch' | 'monitor' | 'settings';
@@ -273,6 +285,14 @@ const state = {
   expandedTextBlocks: new Set<string>(),
   activeTab: 'dispatch' as TabKey,
   config: null as PluginConfig | null,
+  storageInfo: null as StorageInfo | null,
+  runningJobsCount: 0,
+  storageTargetInput: '',
+  storageTargetInitialized: false,
+  storageMigrationMode: 'migrate' as 'migrate' | 'switch',
+  storageSwitching: false,
+  storageConflict: null as { targetDir: string; existingFiles: string[]; reset: boolean } | null,
+  appConnected: false,
   codexProfile: null as CodexProfile | null,
   availableSkills: [] as SkillSummary[],
   jobs: [] as JobItem[],
@@ -340,6 +360,9 @@ const state = {
   lastStatusStripHtml: '',
   lastJobListHtml: '',
   skillsLoaded: false,
+  skillsLoading: false,
+  skillsLoadedCwd: '',
+  profileFullLoading: false,
   lastProfileFetchAt: 0,
   pollTimer: 0 as number | undefined,
   promptDetailsOpen: false,
@@ -864,13 +887,145 @@ function removeSkillFromForm(name: string): void {
 }
 
 /**
- * 按当前会话拉取仪表盘状态，丢弃绑定切换前发出的旧请求。
+ * 计算当前视角应扫描技能的项目目录，用于按需异步加载技能清单
+ * @returns 归一化后的目录字符串
+ */
+function getEffectiveSkillsCwd(): string {
+  return (state.dispatchForm.cwd || state.activeProjectCwd || state.config?.defaultCwd || '').trim();
+}
+
+/**
+ * 同步更新前端存储元信息与目标路径输入框（初始化后仅在强制同步或服务端目录变化时回填，不打断用户清空输入）
+ * @param info 后端返回的存储目录元信息
+ * @param forceSyncInput 是否强制将输入框同步为当前生效目录
+ */
+function applyStorageInfo(info?: StorageInfo | null, forceSyncInput = false): void {
+  if (!info) return;
+  const changedDir = state.storageInfo?.activeDataDir !== info.activeDataDir;
+  state.storageInfo = info;
+  if (forceSyncInput || !state.storageTargetInitialized || changedDir) {
+    state.storageTargetInput = info.activeDataDir || '';
+    state.storageTargetInitialized = true;
+  }
+}
+
+/**
+ * 首帧核心态就绪后，按需在后台异步补拉技能清单、完整用量档案及当前选中任务详情，避免阻塞打开速度
+ */
+function ensureSupplementalDataLoaded(): void {
+  if (!state.appConnected) return;
+  const scopeVersion = state.scopeVersion;
+
+  // 1. 发单页按需异步加载技能目录（避免首包同步扫盘 170ms）
+  const targetSkillCwd = getEffectiveSkillsCwd();
+  if (
+    state.activeTab === 'dispatch' &&
+    !state.skillsLoading &&
+    (!state.skillsLoaded || state.skillsLoadedCwd !== targetSkillCwd)
+  ) {
+    state.skillsLoading = true;
+    const inPane = isConversationPane();
+    const paneConvId = inPane ? ensurePaneConversationId() : '';
+    void app
+      .callServerTool({
+        name: 'app_get_dashboard_state',
+        arguments: {
+          ...(inPane && paneConvId ? { conversation_id: paneConvId } : {}),
+          ...(inPane && state.boundJobIds.length > 0 ? { bound_job_ids: state.boundJobIds } : {}),
+          ...(targetSkillCwd ? { cwd: targetSkillCwd } : {}),
+          include_jobs: false,
+          include_skills: true,
+          include_profile: false,
+        },
+      })
+      .then((res) => {
+        if (scopeVersion !== state.scopeVersion) return;
+        const sc = (res as { structuredContent?: { availableSkills?: SkillSummary[] } })
+          .structuredContent;
+        if (Array.isArray(sc?.availableSkills)) {
+          state.availableSkills = sc.availableSkills;
+          state.skillsLoaded = true;
+          state.skillsLoadedCwd = targetSkillCwd;
+          // 仅在未聚焦输入控件时重绘，避免正在打字时丢失输入焦点
+          const activeTag = document.activeElement?.tagName || '';
+          if (state.activeTab === 'dispatch' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag)) {
+            render();
+          }
+        }
+      })
+      .catch(() => {
+        // 技能补拉失败不打断主流程，下次切页或刷新可重试
+      })
+      .finally(() => {
+        state.skillsLoading = false;
+      });
+  }
+
+  // 2. 若首包跳过 .jsonl 用量扫盘（usagePending），异步补拉完整档案并刷新顶栏状态条
+  if (state.codexProfile?.usagePending && !state.profileFullLoading) {
+    state.profileFullLoading = true;
+    void app
+      .callServerTool({
+        name: 'app_get_dashboard_state',
+        arguments: {
+          include_jobs: false,
+          include_skills: false,
+          include_profile: true,
+          profile_mode: 'full',
+        },
+      })
+      .then((res) => {
+        if (scopeVersion !== state.scopeVersion) return;
+        const sc = (res as { structuredContent?: { codexProfile?: CodexProfile } })
+          .structuredContent;
+        if (sc?.codexProfile) {
+          state.codexProfile = sc.codexProfile;
+          state.lastProfileFetchAt = Date.now();
+          state.lastDashboardSignature = '';
+          const stripWrap = document.querySelector('.status-strip-wrap');
+          const nextStrip = renderStatusStrip();
+          if (stripWrap && nextStrip !== state.lastStatusStripHtml) {
+            state.lastStatusStripHtml = nextStrip;
+            stripWrap.outerHTML = nextStrip;
+            const toggleBtn = document.getElementById('btn-toggle-status-strip');
+            if (toggleBtn) {
+              toggleBtn.onclick = () => {
+                state.statusStripExpanded = !state.statusStripExpanded;
+                render();
+              };
+            }
+          } else if (state.activeTab !== 'monitor') {
+            render();
+          }
+        }
+      })
+      .catch(() => {
+        // 用量异步补拉失败静默忽略，后续定时刷新会自动兜底
+      })
+      .finally(() => {
+        state.profileFullLoading = false;
+      });
+  }
+
+  // 3. 监工页若当前选中任务仍是摘要态，立即按需补全该条完整详情
+  if (state.activeTab === 'monitor') {
+    const visible = getFilteredJobs();
+    const selected = visible.find((j) => j.id === state.selectedJobId) || visible[0];
+    if (selected?.isSummary) {
+      state.selectedJobId = selected.id;
+      void refreshDashboardState(true, { detailOnly: true });
+    }
+  }
+}
+
+/**
+ * 向服务端拉取最新配置与任务状态并更新界面（支持首屏极速核心态、单任务详情补拉与静默轮询）
  * @param forceRender 是否强制重绘
- * @param options 仅刷新详情时可跳过技能与档案查询
+ * @param options 拉取模式选项
  */
 async function refreshDashboardState(
   forceRender = false,
-  options?: { detailOnly?: boolean },
+  options?: { detailOnly?: boolean; coreBoot?: boolean },
 ): Promise<void> {
   const version = state.scopeVersion;
   if (state.pollingVersion === version) {
@@ -884,13 +1039,15 @@ async function refreshDashboardState(
     // 侧边栏发轮询前必须保证存在会话 ID（真实 ID 或临时 pane_xxx），绝不发出无过滤的全局查询
     const paneConvId = inPane ? ensurePaneConversationId() : '';
     const detailOnly = Boolean(options?.detailOnly);
-    const shouldIncludeSkills =
-      !detailOnly && (!state.skillsLoaded || (forceRender && state.activeTab === 'dispatch'));
+    const coreBoot = Boolean(options?.coreBoot);
+    // 技能改由独立异步函数 ensureSupplementalDataLoaded 按需拉取，常规刷新和首屏不再同步阻塞扫盘
+    const shouldIncludeSkills = false;
     const shouldIncludeProfile =
       !detailOnly &&
-      (!state.codexProfile || forceRender || Date.now() - state.lastProfileFetchAt >= 30_000);
-    // 队列条数超过 8 条时才启用非选中任务摘要瘦身，小队列直接拿全量避免切任务等待二次请求
-    const useSummaryOnly = state.jobs.length > 8;
+      (coreBoot || !state.codexProfile || forceRender || Date.now() - state.lastProfileFetchAt >= 30_000);
+    // 始终对非选中任务做摘要瘦身；非监工页首屏时连单条选中详情也一并延迟，彻底消除首屏 600KB+ 载荷
+    const useSummaryOnly = true;
+    const includeSelectedDetail = !coreBoot || state.activeTab === 'monitor';
 
     const res = await app.callServerTool({
       name: 'app_get_dashboard_state',
@@ -899,8 +1056,10 @@ async function refreshDashboardState(
         ...(inPane && state.boundJobIds.length > 0 ? { bound_job_ids: state.boundJobIds } : {}),
         ...(state.selectedJobId ? { selected_job_id: state.selectedJobId } : {}),
         summary_only: useSummaryOnly,
+        include_selected_detail: includeSelectedDetail,
         include_skills: shouldIncludeSkills,
         include_profile: shouldIncludeProfile,
+        profile_mode: coreBoot ? 'fast' : 'full',
       },
     });
     // 旧会话的响应不能写入任务、抽屉摘要或用于去重的签名。
@@ -909,6 +1068,8 @@ async function refreshDashboardState(
       res as {
         structuredContent?: {
           config?: PluginConfig;
+          storageInfo?: StorageInfo;
+          runningJobsCount?: number;
           jobs?: JobItem[];
           paneScopeMeta?: PaneScopeMeta;
           codexProfile?: CodexProfile;
@@ -923,6 +1084,9 @@ async function refreshDashboardState(
     const nextProfile = sc?.codexProfile || state.codexProfile;
     const nextActiveCwd = sc?.activeProjectCwd || state.activeProjectCwd;
     const nextScopeMeta = sc?.paneScopeMeta ?? (inPane ? state.paneScopeMeta : null);
+    const nextStorageInfo = sc?.storageInfo || state.storageInfo;
+    const nextRunningCount =
+      typeof sc?.runningJobsCount === 'number' ? sc.runningJobsCount : state.runningJobsCount;
 
     // 计算轻量结构签名：内容未变时直接跳过 DOM 更新，避免空闲轮询触发重绘
     const nextSignature = computeDashboardSignature(
@@ -931,6 +1095,8 @@ async function refreshDashboardState(
       nextProfile,
       nextActiveCwd,
       nextScopeMeta,
+      nextStorageInfo,
+      nextRunningCount,
     );
     if (!forceRender && nextSignature === state.lastDashboardSignature) {
       return;
@@ -938,6 +1104,12 @@ async function refreshDashboardState(
     state.lastDashboardSignature = nextSignature;
     if (sc?.paneScopeMeta) {
       state.paneScopeMeta = sc.paneScopeMeta;
+    }
+    if (sc?.storageInfo) {
+      applyStorageInfo(sc.storageInfo);
+    }
+    if (typeof sc?.runningJobsCount === 'number') {
+      state.runningJobsCount = sc.runningJobsCount;
     }
 
     if (sc?.codexProfile) {
@@ -947,6 +1119,7 @@ async function refreshDashboardState(
     if (Array.isArray(sc?.availableSkills)) {
       state.availableSkills = sc.availableSkills;
       state.skillsLoaded = true;
+      state.skillsLoadedCwd = getEffectiveSkillsCwd();
     }
     if (sc?.activeProjectCwd && !state.activeProjectCwd) {
       syncDefaultProjectFilter(sc.activeProjectCwd);
@@ -1015,6 +1188,10 @@ async function refreshDashboardState(
 
     if (!canPatchMonitor) {
       render();
+    }
+
+    if (coreBoot || forceRender) {
+      ensureSupplementalDataLoaded();
     }
   } catch (err) {
     if (version === state.scopeVersion) showToast(`刷新状态失败: ${(err as Error).message}`);
@@ -1717,6 +1894,95 @@ async function saveSettingsFromDom(): Promise<void> {
     showToast(`保存失败: ${(err as Error).message}`);
   } finally {
     state.savingConfig = false;
+    render();
+  }
+}
+
+/**
+ * 提交插件自定义数据存储目录切换或恢复默认目录请求，并处理存量冲突与热重载
+ * @param options 切换选项（恢复默认、迁移模式、是否显式覆盖冲突）
+ */
+async function applyStorageDirChange(options: {
+  reset?: boolean;
+  mode?: 'migrate' | 'switch';
+  overwrite?: boolean;
+  targetDir?: string;
+}): Promise<void> {
+  if (state.storageSwitching) return;
+  const reset = Boolean(options.reset);
+  const mode = options.mode || state.storageMigrationMode || 'migrate';
+  const targetDir = reset ? '' : String(options.targetDir ?? state.storageTargetInput).trim();
+
+  if (!reset && !targetDir) {
+    showToast('请先填写目标数据目录的绝对路径。');
+    return;
+  }
+
+  state.storageSwitching = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_set_data_dir',
+      arguments: {
+        ...(reset ? { reset: true } : { target_dir: targetDir }),
+        mode,
+        overwrite: Boolean(options.overwrite),
+      },
+    });
+    const sc = (
+      res as {
+        isError?: boolean;
+        content?: Array<{ text?: string }>;
+        structuredContent?: {
+          changed?: boolean;
+          error?: string;
+          targetDir?: string;
+          existingFiles?: string[];
+          storageInfo?: StorageInfo;
+          config?: PluginConfig;
+        };
+      }
+    );
+    const data = sc.structuredContent;
+    const textMsg = sc.content?.[0]?.text || '';
+
+    if (data?.storageInfo) {
+      applyStorageInfo(data.storageInfo, !sc.isError);
+    }
+
+    if (sc.isError) {
+      if (data?.error === 'TARGET_HAS_EXISTING_DATA') {
+        state.storageConflict = {
+          targetDir: data.targetDir || targetDir || state.storageInfo?.defaultDataDir || '',
+          existingFiles: Array.isArray(data.existingFiles) ? data.existingFiles : [],
+          reset,
+        };
+        showToast('目标目录已存在历史数据，请选择直接切换或覆盖迁移。');
+      } else {
+        state.storageConflict = null;
+        showToast(textMsg || data?.error || '切换数据目录失败');
+      }
+      return;
+    }
+
+    state.storageConflict = null;
+    if (data?.config) {
+      state.config = data.config;
+      syncSettingsForm(data.config, true);
+    }
+    // 切换目录后清空任务基线、签名与技能缓存，立即从新目录全量刷新状态
+    state.selectedJobId = '';
+    state.hasInitializedJobSet = false;
+    state.knownConversationJobIds.clear();
+    state.skillsLoaded = false;
+    state.skillsLoadedCwd = '';
+    state.lastDashboardSignature = '';
+    showToast(textMsg || '插件数据目录已更新');
+    await refreshDashboardState(true);
+  } catch (err) {
+    showToast(`切换数据目录失败: ${(err as Error).message}`);
+  } finally {
+    state.storageSwitching = false;
     render();
   }
 }
@@ -2980,6 +3246,8 @@ function renderSettingsView(): string {
               <div class="field-hint">逗号分隔规则名，或在规则 frontmatter 中写 codex: false</div>
             </div>
           </div>
+
+          ${renderStorageSettingsSection()}
         </div>
 
         <div class="card-footer">
@@ -3039,6 +3307,102 @@ function renderSettingsView(): string {
     <div class="settings-layout">
       ${settingsCardHtml}
       ${doctorCardHtml}
+    </div>
+  `;
+}
+
+/**
+ * 渲染独立「插件数据存储目录」管理区块（查看当前生效路径、自定义切换、恢复默认与冲突确认）
+ */
+function renderStorageSettingsSection(): string {
+  const info = state.storageInfo;
+  const activeDir = info?.activeDataDir || '正在读取...';
+  const defaultDir = info?.defaultDataDir || '';
+  const locked = Boolean(info?.locked);
+  const runningCount = Math.max(
+    state.runningJobsCount,
+    state.jobs.filter((j) => j.status === 'running').length,
+  );
+  const hasRunning = runningCount > 0;
+  const controlsDisabled = locked || hasRunning || state.storageSwitching;
+  const canReset = Boolean(info && (info.isCustom || info.configuredCustomDir || info.fallbackWarning));
+  const statusBadge = locked
+    ? `<span class="badge badge-warn">${info?.lockSource === 'cli' ? '启动参数锁定' : '环境变量锁定'}</span>`
+    : info?.isCustom
+      ? `<span class="badge badge-completed">自定义目录</span>`
+      : `<span class="badge badge-muted">默认目录</span>`;
+
+  const conflictHtml = state.storageConflict
+    ? `
+      <div class="storage-conflict-box">
+        <div>
+          <strong>检测到目标目录已存在历史数据</strong>（${esc(state.storageConflict.existingFiles.join('、') || 'config.json / jobs.json')}）：
+          <code>${esc(state.storageConflict.targetDir)}</code>
+        </div>
+        <div class="storage-conflict-actions">
+          <button id="btn-storage-conflict-switch" type="button" class="btn btn-primary" ${controlsDisabled ? 'disabled' : ''}>
+            直接使用目标目录已有数据
+          </button>
+          <button id="btn-storage-conflict-overwrite" type="button" class="btn btn-danger" ${controlsDisabled ? 'disabled' : ''}>
+            覆盖迁移（保留旧目录备份）
+          </button>
+          <button id="btn-storage-conflict-cancel" type="button" class="btn" ${state.storageSwitching ? 'disabled' : ''}>
+            取消
+          </button>
+        </div>
+      </div>
+    `
+    : '';
+
+  return `
+    <div class="form-section">
+      <div class="section-label">${renderIcon('folder', 'ico-sm')} 插件数据存储目录</div>
+      <div class="storage-meta-bar">
+        ${statusBadge}
+        <span class="brand-sub">MCP Server 与提醒 Hook 共享同一真源目录</span>
+      </div>
+      <div class="storage-path-box" title="${esc(activeDir)}">${esc(activeDir)}</div>
+      ${
+        defaultDir && defaultDir !== activeDir
+          ? `<div class="field-hint" style="margin-bottom:8px;">默认目录：<code>${esc(defaultDir)}</code></div>`
+          : ''
+      }
+      ${
+        info?.fallbackWarning
+          ? `<div class="warn-banner" style="margin-bottom:8px;">${esc(info.fallbackWarning)}</div>`
+          : ''
+      }
+      ${
+        locked
+          ? `<div class="warn-banner" style="margin-bottom:8px;">${esc(info?.lockReason || '当前数据目录已由外部参数锁定，界面中不可修改。')}</div>`
+          : ''
+      }
+      ${
+        !locked && hasRunning
+          ? `<div class="warn-banner" style="margin-bottom:8px;">当前有 ${runningCount} 个运行中的任务，请等待任务结束或先取消后再切换数据目录。</div>`
+          : ''
+      }
+      <div class="field">
+        <label for="cfg-storage-dir">自定义数据目录（绝对路径）</label>
+        <input id="cfg-storage-dir" type="text" value="${esc(state.storageTargetInput)}" placeholder="${esc(defaultDir || '例如 D:\\codex-bridge-data')}" ${controlsDisabled ? 'disabled' : ''} />
+        <div class="field-hint">重装或重启插件后会通过引导指针自动保持该目录；目录不存在时会自动创建。</div>
+      </div>
+      <div class="field">
+        <label for="cfg-storage-mode">切换方式</label>
+        <select id="cfg-storage-mode" ${controlsDisabled ? 'disabled' : ''}>
+          <option value="migrate" ${state.storageMigrationMode === 'migrate' ? 'selected' : ''}>复制当前数据并切换（保留旧目录备份，推荐）</option>
+          <option value="switch" ${state.storageMigrationMode === 'switch' ? 'selected' : ''}>直接使用目标目录已有数据 / 初始化空目录</option>
+        </select>
+      </div>
+      <div class="storage-actions">
+        <button id="btn-apply-storage-dir" type="button" class="btn btn-primary" ${controlsDisabled ? 'disabled' : ''}>
+          ${state.storageSwitching ? '切换中...' : '应用目录切换'}
+        </button>
+        <button id="btn-reset-storage-dir" type="button" class="btn" ${controlsDisabled || !canReset ? 'disabled' : ''}>
+          恢复默认目录
+        </button>
+      </div>
+      ${conflictHtml}
     </div>
   `;
 }
@@ -3140,18 +3504,46 @@ function renderStatusStrip(): string {
     : '';
 
   const account = profile?.account;
-  const userLabel = account?.loggedIn
-    ? account.email || account.name || '已登录'
-    : '未登录';
-  const planBadge = account?.planType ? account.planType.toUpperCase() : account?.loggedIn ? '已登录' : '未登录';
-  const accountSub = account?.loggedIn
-    ? `方式：${account.authMode || 'chatgpt'}${account.subscriptionUntil ? ` · 至 ${account.subscriptionUntil.slice(0, 10)}` : ''}`
-    : '请在终端运行 codex login';
+  const profileLoading = !profile;
+  const userLabel = profileLoading
+    ? '正在同步账号…'
+    : account?.loggedIn
+      ? account.email || account.name || '已登录'
+      : '未登录';
+  const planBadge = profileLoading
+    ? '同步中'
+    : account?.planType
+      ? account.planType.toUpperCase()
+      : account?.loggedIn
+        ? '已登录'
+        : '未登录';
+  const accountBadgeCls = profileLoading
+    ? 'badge-muted'
+    : account?.loggedIn
+      ? 'badge-completed'
+      : 'badge-failed';
+  const accountSub = profileLoading
+    ? '正在读取本机 Codex 登录与配置信息'
+    : account?.loggedIn
+      ? `方式：${account.authMode || 'chatgpt'}${account.subscriptionUntil ? ` · 至 ${account.subscriptionUntil.slice(0, 10)}` : ''}`
+      : '请在终端运行 codex login';
 
   const primaryWin = profile?.usage?.primary || null;
   const secondaryWin = profile?.usage?.secondary || null;
-  const primaryText = primaryWin ? (primaryWin.isExpired ? '已重置' : `${primaryWin.usedPercent}%`) : '--';
-  const secondaryText = secondaryWin ? (secondaryWin.isExpired ? '已重置' : `${secondaryWin.usedPercent}%`) : '--';
+  const primaryText = primaryWin
+    ? primaryWin.isExpired
+      ? '已重置'
+      : `${primaryWin.usedPercent}%`
+    : profile?.usagePending
+      ? '…'
+      : '--';
+  const secondaryText = secondaryWin
+    ? secondaryWin.isExpired
+      ? '已重置'
+      : `${secondaryWin.usedPercent}%`
+    : profile?.usagePending
+      ? '…'
+      : '--';
 
   return `
     <div class="status-strip-wrap ${state.statusStripExpanded ? 'expanded' : ''}">
@@ -3168,7 +3560,7 @@ function renderStatusStrip(): string {
         <div class="stat-card">
           <div class="stat-head">
             <span class="stat-head-label">${renderIcon('user', 'ico-sm')} Codex 账号</span>
-            <span class="badge ${account?.loggedIn ? 'badge-completed' : 'badge-failed'}">${esc(planBadge)}</span>
+            <span class="badge ${accountBadgeCls}">${esc(planBadge)}</span>
           </div>
           <div class="stat-value" title="${esc(userLabel)}">${esc(userLabel)}</div>
           <div class="stat-sub" title="${esc(accountSub)}">${esc(accountSub)}</div>
@@ -3388,6 +3780,7 @@ function bindEvents(): void {
     btn.onclick = () => {
       state.activeTab = (btn.dataset.tab as TabKey) || 'dispatch';
       render();
+      ensureSupplementalDataLoaded();
     };
   });
 
@@ -3409,7 +3802,17 @@ function bindEvents(): void {
 
   // 保留本次渲染的表单引用，旧节点在切换时触发的 change 不能改写新会话。
   const form = state.dispatchForm;
-  bindInput('in-cwd', (v) => (form.cwd = v));
+  const cwdInputEl = document.getElementById('in-cwd') as HTMLInputElement | null;
+  if (cwdInputEl) {
+    cwdInputEl.oninput = () => (form.cwd = cwdInputEl.value);
+    cwdInputEl.onchange = () => {
+      form.cwd = cwdInputEl.value;
+      // 手动变更项目目录后按需异步补拉对应项目的技能列表
+      if (state.activeTab === 'dispatch') {
+        ensureSupplementalDataLoaded();
+      }
+    };
+  }
   bindInput('in-prompt', (v) => (form.prompt = v));
   bindInput('in-model', (v) => (form.model = v));
   bindInput('in-effort', (v) => {
@@ -3665,6 +4068,56 @@ function bindEvents(): void {
   const saveCfgBtn = document.getElementById('btn-save-config');
   if (saveCfgBtn) saveCfgBtn.onclick = () => void saveSettingsFromDom();
 
+  bindInput('cfg-storage-dir', (v) => {
+    state.storageTargetInput = v;
+    state.storageTargetInitialized = true;
+    if (state.storageConflict) {
+      state.storageConflict = null;
+      // 同步移除旧冲突卡片 DOM，既避免误点旧路径按钮又不打断输入框焦点
+      document.querySelector('.storage-conflict-box')?.remove();
+    }
+  });
+  bindInput('cfg-storage-mode', (v) => {
+    state.storageMigrationMode = v === 'switch' ? 'switch' : 'migrate';
+  });
+  const applyStorageBtn = document.getElementById('btn-apply-storage-dir');
+  if (applyStorageBtn) {
+    applyStorageBtn.onclick = () => void applyStorageDirChange({ reset: false });
+  }
+  const resetStorageBtn = document.getElementById('btn-reset-storage-dir');
+  if (resetStorageBtn) {
+    resetStorageBtn.onclick = () => void applyStorageDirChange({ reset: true });
+  }
+  const conflictSwitchBtn = document.getElementById('btn-storage-conflict-switch');
+  if (conflictSwitchBtn && state.storageConflict) {
+    const conflict = state.storageConflict;
+    conflictSwitchBtn.onclick = () =>
+      void applyStorageDirChange({
+        reset: conflict.reset,
+        targetDir: conflict.targetDir,
+        mode: 'switch',
+        overwrite: false,
+      });
+  }
+  const conflictOverwriteBtn = document.getElementById('btn-storage-conflict-overwrite');
+  if (conflictOverwriteBtn && state.storageConflict) {
+    const conflict = state.storageConflict;
+    conflictOverwriteBtn.onclick = () =>
+      void applyStorageDirChange({
+        reset: conflict.reset,
+        targetDir: conflict.targetDir,
+        mode: 'migrate',
+        overwrite: true,
+      });
+  }
+  const conflictCancelBtn = document.getElementById('btn-storage-conflict-cancel');
+  if (conflictCancelBtn) {
+    conflictCancelBtn.onclick = () => {
+      state.storageConflict = null;
+      render();
+    };
+  }
+
   const doctorBtn = document.getElementById('btn-run-doctor');
   if (doctorBtn) doctorBtn.onclick = () => void runDoctorCheck();
 }
@@ -3797,6 +4250,7 @@ function syncHostTheme(ctx: ReturnType<App['getHostContext']>): void {
 async function bootstrap(): Promise<void> {
   let receivedInitialToolResult = false;
   let pendingExplicitJobId = '';
+  let resolveInitialWait: (() => void) | null = null;
 
   // 在 connect 之前注册所有处理器，确保不错过初始工具结果与主题推送
   app.ontoolresult = (result) => {
@@ -3810,7 +4264,10 @@ async function bootstrap(): Promise<void> {
           activeConversationId?: string;
           activeConversationTitle?: string;
           availableSkills?: SkillSummary[];
+          skillsLoaded?: boolean;
           config?: PluginConfig;
+          storageInfo?: StorageInfo;
+          runningJobsCount?: number;
           jobs?: JobItem[];
           paneScopeMeta?: PaneScopeMeta;
           codexProfile?: CodexProfile;
@@ -3829,9 +4286,19 @@ async function bootstrap(): Promise<void> {
     if (sc?.paneScopeMeta) {
       state.paneScopeMeta = sc.paneScopeMeta;
     }
+    if (sc?.storageInfo) {
+      applyStorageInfo(sc.storageInfo);
+    }
+    if (typeof sc?.runningJobsCount === 'number') {
+      state.runningJobsCount = sc.runningJobsCount;
+    }
     if (Array.isArray(sc?.availableSkills)) {
       state.availableSkills = sc.availableSkills;
       state.skillsLoaded = true;
+      state.skillsLoadedCwd = getEffectiveSkillsCwd();
+    } else if (sc?.skillsLoaded === false) {
+      state.skillsLoaded = false;
+      state.skillsLoadedCwd = '';
     }
     if (sc?.activeProjectCwd) {
       syncDefaultProjectFilter(sc.activeProjectCwd);
@@ -3860,6 +4327,11 @@ async function bootstrap(): Promise<void> {
       syncDispatchDefaults(sc.config, firstLoad);
       syncSettingsForm(sc.config, false);
       receivedInitialToolResult = true;
+      if (resolveInitialWait) {
+        const wake = resolveInitialWait;
+        resolveInitialWait = null;
+        wake();
+      }
     }
     if (sc?.selectedJobId && (sc?.activeConversationId || explicitJob || !isConversationPane())) {
       state.selectedJobId = sc.selectedJobId;
@@ -3871,17 +4343,19 @@ async function bootstrap(): Promise<void> {
     // 清空旧数据指纹，确保显式推送新任务后下一轮轮询不被误判为未变化
     state.lastDashboardSignature = '';
     render();
+    // 首包只带核心态，首帧落地后在后台异步补拉技能、用量与选中任务详情
+    ensureSupplementalDataLoaded();
   };
 
   app.onhostcontextchanged = (ctx) => {
     syncHostTheme(ctx);
   };
 
-  // 首次渲染前先按系统色板兜底，连接宿主后会立即由 hostContext 精准覆盖
+  // 仅同步主题变量，保留 template.html 内联首帧骨架直到连接完成并拿到首包核心态，避免闪烁空表单
   syncHostTheme(undefined);
-  render();
 
   await app.connect();
+  state.appConnected = true;
   syncHostTheme(app.getHostContext());
   const caps = app.getHostCapabilities();
   state.canSendMessage = Boolean((caps as { message?: unknown } | undefined)?.message);
@@ -3905,15 +4379,25 @@ async function bootstrap(): Promise<void> {
     state.selectedProjectKey = 'ALL';
   }
 
-  // 等待宿主异步推送 ontoolresult（最多 120ms），避免 connect 刚结束就用临时 pane_xxx 抢跑一次空查询
-  if (!receivedInitialToolResult) {
-    await new Promise<void>((resolve) => window.setTimeout(resolve, 120));
+  // 仅右侧边栏短暂让步等待宿主异步推送 ontoolresult（最多 50ms，到达即唤醒）；全屏总窗口直接发起极速核心态拉取
+  if (!receivedInitialToolResult && state.canSendMessage) {
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(() => {
+        resolveInitialWait = null;
+        resolve();
+      }, 50);
+      resolveInitialWait = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+    });
   }
 
   if (!receivedInitialToolResult) {
-    await refreshDashboardState();
+    await refreshDashboardState(false, { coreBoot: true });
   } else {
     render();
+    ensureSupplementalDataLoaded();
   }
 
   // 延后 2 秒再静默同步云端实时用量，避免与侧边栏首屏渲染争抢 CPU/IO

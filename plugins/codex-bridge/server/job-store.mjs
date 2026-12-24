@@ -923,6 +923,54 @@ export class JobStore {
   }
 
   /**
+   * 检查当前是否存在运行中或尚未完全释放写入占用的任务
+   * @returns {boolean} 是否存在活跃任务
+   */
+  hasRunningJobs() {
+    if (this.#exitingWrites.size > 0) return true;
+    for (const job of this.jobs.values()) {
+      if (job.status === 'running') return true;
+    }
+    return false;
+  }
+
+  /**
+   * 统计当前处于运行中的任务数量
+   * @returns {number} 运行中任务数
+   */
+  countRunningJobs() {
+    let count = 0;
+    for (const job of this.jobs.values()) {
+      if (job.status === 'running') count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * 在无运行中任务的前提下热切换持久化目录并重新加载历史任务
+   * @param {string} nextDataDir 新的数据目录绝对路径
+   */
+  reloadFromDir(nextDataDir) {
+    if (this.hasRunningJobs()) {
+      throw new Error('存在运行中的任务，禁止热切换任务存储目录');
+    }
+    const resolvedDir = String(nextDataDir || '').trim();
+    if (!resolvedDir) {
+      throw new Error('JobStore 切换目录需要非空的 nextDataDir');
+    }
+    this.dataDir = path.resolve(resolvedDir);
+    this.filePath = path.join(this.dataDir, 'jobs.json');
+    this.jobs.clear();
+    this.processes.clear();
+    this.waiters.clear();
+    this.#exitingWrites.clear();
+    this.#turnControls.clear();
+    this.#pinnedJobs.clear();
+    this.#writePathKeys.clear();
+    this.#loadFromDisk();
+  }
+
+  /**
    * 按创建时间倒序返回任务列表
    * @param {number} limit 返回条数上限
    * @returns {object[]} 任务数组

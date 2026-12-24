@@ -308,25 +308,30 @@ export async function fetchLiveCodexRateLimits(timeoutMs = 15000) {
 /**
  * 汇总读取本机 Codex 默认模型、登录账号以及 5 小时/周用量（优先使用内存中的云端实时缓存，其次回退本地快照）
  * @param {string|undefined} customCodexHome 可选自定义 CODEX_HOME（用于测试）
+ * @param {{ includeLocalUsage?: boolean }} [options] 读取选项；首屏极速模式可传 includeLocalUsage: false 跳过磁盘 .jsonl 扫盘
  * @returns {object} codexProfile 结构化对象
  */
-export function readCodexProfile(customCodexHome) {
+export function readCodexProfile(customCodexHome, options = {}) {
+  const includeLocalUsage = options.includeLocalUsage !== false;
   const useCache = !customCodexHome;
   const recent = useCache && getRecentRateLimits();
   // 推送到达后立即更新默认档案，不能把当前账号用量混入自定义目录。
   if (recent && recent.updatedAt > (Date.parse(cachedLiveUsage?.updatedAt) || 0)) rememberUsage(recent);
   if (useCache && cachedDefaultProfile && Date.now() - cachedDefaultProfileAt < PROFILE_CACHE_TTL_MS) {
-    return structuredClone(cachedDefaultProfile);
+    return { ...structuredClone(cachedDefaultProfile), usagePending: false };
   }
 
   const codexHome = resolveCodexHome(customCodexHome);
   const toml = readCodexConfigToml(codexHome);
   const account = readCodexAccount(codexHome);
-  // 已有云端实时用量缓存时跳过全盘扫描 sessions/*.jsonl，大幅降低轮询 I/O 阻塞
-  const usage =
-    useCache && cachedLiveUsage
-      ? structuredClone(cachedLiveUsage)
-      : readLatestRateLimits(codexHome);
+  // 已有云端实时用量缓存时跳过全盘扫描 sessions/*.jsonl；快速模式下无热缓存则延迟由异步请求补拉
+  const hasLiveCache = useCache && Boolean(cachedLiveUsage);
+  const usage = hasLiveCache
+    ? structuredClone(cachedLiveUsage)
+    : includeLocalUsage
+      ? readLatestRateLimits(codexHome)
+      : null;
+  const usagePending = !hasLiveCache && !includeLocalUsage;
   const availableModels = readAvailableModels(codexHome);
 
   // 若 auth.json 未给出套餐类型但 rate_limits 里有，则补全
@@ -341,9 +346,11 @@ export function readCodexProfile(customCodexHome) {
     availableModels,
     account,
     usage,
+    usagePending,
   };
 
-  if (useCache) {
+  // 仅完整读取结果才写入默认档案缓存，避免快速模式的空用量污染后续完整查询
+  if (useCache && !usagePending) {
     cachedDefaultProfile = structuredClone(profile);
     cachedDefaultProfileAt = Date.now();
   }

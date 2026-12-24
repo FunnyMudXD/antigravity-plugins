@@ -982,17 +982,20 @@ test('MCP Server 协议握手、双入口元数据、UI 资源、配置持久化
     // 2. tools/list 校验双入口与可见性分层
     const toolsRes = await client.request('tools/list');
     const tools = toolsRes.result.tools;
-    // 原有 12 个工具保持可用，另有分叉、纠偏和仅 UI 认领绑定三个入口。
+    // 原有 12 个工具保持可用，另有分叉、纠偏、仅 UI 认领绑定与存储目录配置四个入口。
+    const extraTools = ['codex_fork', 'codex_job_steer', 'app_bind_job_conversation', 'app_set_data_dir'];
     assert.equal(
-      tools.filter((tool) => !['codex_fork', 'codex_job_steer', 'app_bind_job_conversation'].includes(tool.name)).length,
+      tools.filter((tool) => !extraTools.includes(tool.name)).length,
       12,
     );
-    assert.equal(tools.length, 15);
-    for (const name of ['codex_fork', 'codex_job_steer', 'app_bind_job_conversation']) {
+    assert.equal(tools.length, 16);
+    for (const name of extraTools) {
       assert.ok(tools.some((tool) => tool.name === name));
     }
     const bindTool = tools.find((tool) => tool.name === 'app_bind_job_conversation');
     assert.deepEqual(bindTool._meta.ui.visibility, ['app']);
+    const storageTool = tools.find((tool) => tool.name === 'app_set_data_dir');
+    assert.deepEqual(storageTool._meta.ui.visibility, ['app']);
     for (const name of ['codex_exec', 'codex_resume']) {
       assert.deepEqual(tools.find((tool) => tool.name === name).inputSchema.properties.engine.enum, ['auto', 'app-server', 'exec']);
     }
@@ -2951,17 +2954,48 @@ test('open_codex_console 忽略其他对话的任务编号，只从当前对话�
     assert.equal(state.activeConversationTitle, '当前标题');
     assert.equal(state.activeProjectCwd, own.cwd);
     assert.equal(state.focusTab, 'dispatch');
-    assert.ok(state.availableSkills.some((skill) => skill.name === 'scope-local'));
-    assert.ok(!state.availableSkills.some((skill) => skill.name === 'scope-foreign'));
+    // 首包轻载不再同步扫描技能目录，改为前端携带 activeProjectCwd 异步补拉
+    assert.equal(state.skillsLoaded, false);
+    assert.equal(state.availableSkills, undefined);
+    const localSkills = (
+      await call('app_get_dashboard_state', {
+        conversation_id: 'local',
+        cwd: state.activeProjectCwd,
+        include_jobs: false,
+        include_skills: true,
+        include_profile: false,
+      })
+    ).structuredContent.availableSkills;
+    assert.ok(localSkills.some((skill) => skill.name === 'scope-local'));
+    assert.ok(!localSkills.some((skill) => skill.name === 'scope-foreign'));
     assert.match(opened.content[0].text, /运行中任务 0 个/);
   }
   const empty = (await call('open_codex_console', { jobId: other.id, conversation_id: 'empty' })).structuredContent;
   assert.deepEqual([empty.selectedJobId, empty.activeProjectCwd, empty.activeConversationTitle], ['', '', '']);
   assert.equal(empty.explicitJobSelection, false);
-  assert.ok(!empty.availableSkills.some((skill) => skill.name === 'scope-foreign'));
+  assert.equal(empty.skillsLoaded, false);
+  const emptySkills = (
+    await call('app_get_dashboard_state', {
+      conversation_id: 'empty',
+      include_jobs: false,
+      include_skills: true,
+      include_profile: false,
+    })
+  ).structuredContent.availableSkills;
+  assert.ok(!emptySkills.some((skill) => skill.name === 'scope-foreign'));
   const allowed = (await call('open_codex_console', { jobId: ' ' + other.id + ' ', conversation_id: 'foreign' })).structuredContent;
   assert.deepEqual([allowed.explicitJobSelection, allowed.selectedJobId, allowed.activeProjectCwd], [true, other.id, other.cwd]);
-  assert.ok(allowed.availableSkills.some((skill) => skill.name === 'scope-foreign'));
+  assert.equal(allowed.skillsLoaded, false);
+  const foreignSkills = (
+    await call('app_get_dashboard_state', {
+      conversation_id: 'foreign',
+      cwd: allowed.activeProjectCwd,
+      include_jobs: false,
+      include_skills: true,
+      include_profile: false,
+    })
+  ).structuredContent.availableSkills;
+  assert.ok(foreignSkills.some((skill) => skill.name === 'scope-foreign'));
   await call('codex_job_cancel', { job_id: other.id });
 });
 
@@ -3267,5 +3301,442 @@ test('JobStore 单删和批删共用对话、编号、目录和项目过滤，�
     assert.equal(store.deleteJob(boundTarget, { conversationId: 'other', jobIds: [bound.id] }).deletedCount, 0);
     assert.equal(store.deleteJob(boundTarget, { jobIds: [bound.id] }).deletedCount, 0);
     assert.equal(store.deleteJob(boundTarget, { conversationId: 'safe' }).deletedCount, 1);
+  }
+});
+
+test('首屏轻载拆分：open_codex_console 与 app_get_dashboard_state 支持极速核心态、按需补拉及单文件瘦身骨架', async (t) => {
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-fastboot-'));
+  const tmpCodexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-fastboot-'));
+  const tmpProjectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-proj-fastboot-'));
+  t.after(() => {
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+    fs.rmSync(tmpCodexHome, { recursive: true, force: true });
+    fs.rmSync(tmpProjectDir, { recursive: true, force: true });
+  });
+
+  // 构造模拟 ~/.codex 配置与本地会话用量日志，用于验证 fast 模式跳过 .jsonl 扫盘、full 模式正常读取
+  fs.writeFileSync(path.join(tmpCodexHome, 'config.toml'), 'model = "gpt-5.3-codex"\nmodel_reasoning_effort = "high"\n', 'utf8');
+  const sessionsDir = path.join(tmpCodexHome, 'sessions', '2026', '12', '24');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sessionsDir, 'rollout-fastboot.jsonl'),
+    `${JSON.stringify({
+      timestamp: new Date().toISOString(),
+      payload: {
+        rate_limits: {
+          limit_id: 'codex',
+          plan_type: 'pro',
+          primary: { used_percent: 25, window_minutes: 300, resets_at: Math.floor(Date.now() / 1000) + 3600 },
+          secondary: { used_percent: 40, window_minutes: 10080, resets_at: Math.floor(Date.now() / 1000) + 86400 },
+        },
+      },
+    })}\n`,
+    'utf8',
+  );
+
+  // 构造项目级技能与带有超大正文的任务记录
+  const skillDir = path.join(tmpProjectDir, '.agents', 'skills', 'fastboot-demo-skill');
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: fastboot-demo-skill\ndescription: 首屏异步补拉验证\n---\n', 'utf8');
+
+  const preStore = new JobStore(tmpDataDir);
+  const bigJob = preStore.createJob({
+    prompt: 'A'.repeat(600),
+    cwd: tmpProjectDir,
+    conversationId: 'conv-fast',
+    conversationTitle: '首屏验证对话',
+  });
+  preStore.finishJob(bigJob.id, 'completed', {
+    lastMessage: '超长详细汇报'.repeat(500),
+    gitDiffStat: '10 files changed',
+  });
+
+  // 启动 MCP Server（使用独立 CODEX_HOME 避免受宿主机热缓存干扰）
+  const child = spawn(process.execPath, [SERVER_ENTRY, `--default-data-dir=${tmpDataDir}`], {
+    cwd: PLUGIN_ROOT,
+    env: { ...process.env, CODEX_HOME: tmpCodexHome, CODEX_BRIDGE_DATA_DIR: '' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let buffer = '';
+  let nextId = 1;
+  const pending = new Map();
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk.toString('utf8');
+    let idx;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && pending.has(msg.id)) {
+        const resolver = pending.get(msg.id);
+        pending.delete(msg.id);
+        resolver(msg);
+      }
+    }
+  });
+  const req = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`请求超时: ${method}`));
+      }, 10000);
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  t.after(() => child.kill());
+
+  await req('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fastboot-test', version: '1.0.0' } });
+
+  // 1. open_codex_console 默认发单视角首包：跳过技能扫盘与 .jsonl 用量扫盘，任务全走摘要态
+  const openRes = await req('tools/call', {
+    name: 'open_codex_console',
+    arguments: { conversation_id: 'conv-fast' },
+  });
+  const openSc = openRes.result.structuredContent;
+  assert.equal(openSc.skillsLoaded, false);
+  assert.equal(openSc.availableSkills, undefined);
+  assert.equal(openSc.codexProfile.usagePending, true);
+  assert.equal(openSc.codexProfile.usage, null);
+  assert.equal(openSc.codexProfile.defaultModel, 'gpt-5.3-codex');
+  assert.equal(openSc.jobs.length, 1);
+  assert.equal(openSc.jobs[0].isSummary, true);
+  assert.equal(openSc.jobs[0].lastMessage, '');
+  assert.equal(openSc.storageInfo.activeDataDir, path.resolve(tmpDataDir));
+
+  // 2. 首屏核心态 app_get_dashboard_state（fast + include_selected_detail: false + include_skills: false）
+  const coreRes = await req('tools/call', {
+    name: 'app_get_dashboard_state',
+    arguments: {
+      conversation_id: 'conv-fast',
+      summary_only: true,
+      include_selected_detail: false,
+      include_skills: false,
+      include_profile: true,
+      profile_mode: 'fast',
+    },
+  });
+  const coreSc = coreRes.result.structuredContent;
+  assert.equal(coreSc.availableSkills, undefined);
+  assert.equal(coreSc.codexProfile.usagePending, true);
+  assert.equal(coreSc.jobs[0].isSummary, true);
+  assert.equal(coreSc.jobs[0].lastMessage, '');
+
+  // 3. 异步补拉技能（include_jobs: false, include_profile: false, cwd）
+  const skillsRes = await req('tools/call', {
+    name: 'app_get_dashboard_state',
+    arguments: {
+      conversation_id: 'conv-fast',
+      cwd: tmpProjectDir,
+      include_jobs: false,
+      include_skills: true,
+      include_profile: false,
+    },
+  });
+  const skillsSc = skillsRes.result.structuredContent;
+  assert.equal(skillsSc.jobs, undefined);
+  assert.equal(skillsSc.codexProfile, undefined);
+  assert.ok(skillsSc.availableSkills.some((s) => s.name === 'fastboot-demo-skill'));
+
+  // 4. 异步补拉完整档案（profile_mode: 'full', include_jobs: false）
+  const profileRes = await req('tools/call', {
+    name: 'app_get_dashboard_state',
+    arguments: {
+      include_jobs: false,
+      include_skills: false,
+      include_profile: true,
+      profile_mode: 'full',
+    },
+  });
+  const profileSc = profileRes.result.structuredContent;
+  assert.equal(profileSc.jobs, undefined);
+  assert.equal(profileSc.codexProfile.usagePending, false);
+  assert.equal(profileSc.codexProfile.usage.primary.usedPercent, 25);
+
+  // 5. 验证构建产物包含首帧骨架、主题防闪、存储目录 UI 且显著瘦身
+  const htmlRes = await req('resources/read', { uri: 'ui://codex-bridge/app.html' });
+  const html = htmlRes.result.contents[0].text;
+  assert.ok(html.includes('boot-shell'));
+  assert.ok(html.includes('prefers-color-scheme: dark'));
+  assert.ok(html.includes('cfg-storage-dir'));
+  assert.ok(Buffer.byteLength(html, 'utf8') < 420 * 1024, `单文件 HTML 应小于 420KB，实际为 ${Buffer.byteLength(html, 'utf8')} B`);
+});
+
+test('自定义插件数据存储目录：优先级锁定、安全迁移、冲突防护、运行中拦截、恢复默认与失效指针回退', async (t) => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-storage-base-'));
+  const customDirA = path.join(os.tmpdir(), `codex-storage-a-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+  const customDirB = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-storage-b-'));
+  const lockedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-storage-locked-'));
+  const filePathNotDir = path.join(baseDir, 'not-a-directory.txt');
+  fs.writeFileSync(filePathNotDir, 'plain file', 'utf8');
+
+  t.after(() => {
+    for (const d of [baseDir, customDirA, customDirB, lockedDir]) {
+      fs.rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  // 准备初始数据：在默认 baseDir 写入一份自定义配置与历史任务
+  const initCfg = new ConfigStore(baseDir);
+  initCfg.saveConfig({ defaultModel: 'gpt-storage-base', defaultTimeoutSec: 420 });
+  const initJobs = new JobStore(baseDir);
+  const jBase = initJobs.createJob({ prompt: 'base 任务', cwd: baseDir, conversationId: 'conv-storage' });
+  initJobs.finishJob(jBase.id, 'completed');
+  fs.writeFileSync(path.join(baseDir, 'hook-state.json'), JSON.stringify({ sample: { at: 1 } }), 'utf8');
+
+  // 辅助函数：按指定启动参数和环境变量拉起独立 MCP Server
+  function startServerClient(cliArgs, extraEnv = {}) {
+    const child = spawn(process.execPath, [SERVER_ENTRY, ...cliArgs], {
+      cwd: PLUGIN_ROOT,
+      env: { ...process.env, CODEX_BRIDGE_DATA_DIR: '', PLUGIN_DATA: '', ...extraEnv },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let buf = '';
+    let idSeq = 1;
+    const waiters = new Map();
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id && waiters.has(msg.id)) {
+          const fn = waiters.get(msg.id);
+          waiters.delete(msg.id);
+          fn(msg);
+        }
+      }
+    });
+    return {
+      async req(method, params = {}) {
+        const id = idSeq++;
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            waiters.delete(id);
+            reject(new Error(`timeout: ${method}`));
+          }, 10000);
+          waiters.set(id, (msg) => {
+            clearTimeout(timer);
+            resolve(msg);
+          });
+          child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+        });
+      },
+      close() {
+        child.kill();
+      },
+    };
+  }
+
+  // 1. 显式 --data-dir 与 CODEX_BRIDGE_DATA_DIR 均应强制锁定并拒绝 app_set_data_dir
+  for (const [cliArgs, extraEnv, expectedLockSource] of [
+    [[`--data-dir=${lockedDir}`], {}, 'cli'],
+    [[`--default-data-dir=${baseDir}`], { CODEX_BRIDGE_DATA_DIR: lockedDir }, 'env'],
+  ]) {
+    const lockedClient = startServerClient(cliArgs, extraEnv);
+    try {
+      await lockedClient.req('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'lock-test', version: '1.0.0' } });
+      const dash = await lockedClient.req('tools/call', { name: 'app_get_dashboard_state', arguments: { include_skills: false, include_profile: false } });
+      assert.equal(dash.result.structuredContent.storageInfo.locked, true);
+      assert.equal(dash.result.structuredContent.storageInfo.lockSource, expectedLockSource);
+      assert.equal(dash.result.structuredContent.storageInfo.activeDataDir, path.resolve(lockedDir));
+
+      const denied = await lockedClient.req('tools/call', {
+        name: 'app_set_data_dir',
+        arguments: { target_dir: customDirA, mode: 'migrate' },
+      });
+      assert.equal(denied.result.isError, true);
+      assert.equal(denied.result.structuredContent.error, 'STORAGE_LOCKED');
+    } finally {
+      lockedClient.close();
+    }
+  }
+
+  // 2. 正常 --default-data-dir 启动：校验非法路径、自动建目录、复制迁移并保留旧目录备份
+  const client1 = startServerClient([`--default-data-dir=${baseDir}`]);
+  try {
+    await client1.req('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'storage-test', version: '1.0.0' } });
+
+    const invalidRel = await client1.req('tools/call', {
+      name: 'app_set_data_dir',
+      arguments: { target_dir: 'relative/path', mode: 'migrate' },
+    });
+    assert.equal(invalidRel.result.isError, true);
+    assert.equal(invalidRel.result.structuredContent.error, 'INVALID_PATH');
+
+    // Windows 下缺少盘符的根相对路径也应被拒绝，防止随工作盘符漂移
+    if (process.platform === 'win32') {
+      const invalidRootRel = await client1.req('tools/call', {
+        name: 'app_set_data_dir',
+        arguments: { target_dir: '\\codex-drive-missing', mode: 'migrate' },
+      });
+      assert.equal(invalidRootRel.result.isError, true);
+      assert.equal(invalidRootRel.result.structuredContent.error, 'INVALID_PATH');
+    }
+
+    const invalidFile = await client1.req('tools/call', {
+      name: 'app_set_data_dir',
+      arguments: { target_dir: filePathNotDir, mode: 'migrate' },
+    });
+    assert.equal(invalidFile.result.isError, true);
+    assert.equal(invalidFile.result.structuredContent.error, 'DIR_UNUSABLE');
+
+    // 通过目录联接/符号链接指向当前生效目录时，应识别为同一物理目录且不触发冲突误报
+    const symlinkToBase = path.join(os.tmpdir(), `codex-storage-link-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+    t.after(() => fs.rmSync(symlinkToBase, { recursive: true, force: true }));
+    fs.symlinkSync(baseDir, symlinkToBase, process.platform === 'win32' ? 'junction' : 'dir');
+    const sameViaLink = await client1.req('tools/call', {
+      name: 'app_set_data_dir',
+      arguments: { target_dir: symlinkToBase, mode: 'migrate' },
+    });
+    assert.equal(sameViaLink.result.isError, undefined);
+    assert.equal(sameViaLink.result.structuredContent.changed, false);
+
+    // 自动创建 customDirA 并迁移 config.json / jobs.json / hook-state.json
+    const migrated = await client1.req('tools/call', {
+      name: 'app_set_data_dir',
+      arguments: { target_dir: customDirA, mode: 'migrate' },
+    });
+    assert.equal(migrated.result.isError, undefined);
+    assert.equal(migrated.result.structuredContent.changed, true);
+    assert.equal(migrated.result.structuredContent.storageInfo.isCustom, true);
+    assert.equal(migrated.result.structuredContent.storageInfo.activeDataDir, path.resolve(customDirA));
+    assert.deepEqual(
+      new Set(migrated.result.structuredContent.migratedFiles),
+      new Set(['config.json', 'jobs.json', 'hook-state.json']),
+    );
+    // 验证新目录数据与旧目录备份并存，且引导指针已落盘在 baseDir
+    assert.equal(JSON.parse(fs.readFileSync(path.join(customDirA, 'config.json'), 'utf8')).defaultModel, 'gpt-storage-base');
+    assert.ok(fs.existsSync(path.join(baseDir, 'config.json')));
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(baseDir, 'storage-location.json'), 'utf8')).customDataDir,
+      path.resolve(customDirA),
+    );
+  } finally {
+    client1.close();
+  }
+
+  // 3. 重启 MCP Server 后自动命中 customDirA；测试目标目录已有数据冲突与 switch / overwrite 覆盖
+  fs.writeFileSync(path.join(customDirB, 'config.json'), JSON.stringify({ defaultModel: 'gpt-from-dir-b' }), 'utf8');
+  fs.writeFileSync(path.join(customDirB, 'jobs.json'), '[]', 'utf8');
+
+  const client2 = startServerClient([`--default-data-dir=${baseDir}`]);
+  try {
+    await client2.req('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'storage-test-2', version: '1.0.0' } });
+    const afterRestart = await client2.req('tools/call', {
+      name: 'app_get_dashboard_state',
+      arguments: { include_skills: false, include_profile: false },
+    });
+    assert.equal(afterRestart.result.structuredContent.storageInfo.activeDataDir, path.resolve(customDirA));
+    assert.equal(afterRestart.result.structuredContent.config.defaultModel, 'gpt-storage-base');
+
+    // 未开启 overwrite 时迁移到已有数据的 customDirB 应被阻断并返回冲突文件清单
+    const conflict = await client2.req('tools/call', {
+      name: 'app_set_data_dir',
+      arguments: { target_dir: customDirB, mode: 'migrate', overwrite: false },
+    });
+    assert.equal(conflict.result.isError, true);
+    assert.equal(conflict.result.structuredContent.error, 'TARGET_HAS_EXISTING_DATA');
+    assert.deepEqual(new Set(conflict.result.structuredContent.existingFiles), new Set(['config.json', 'jobs.json']));
+
+    // 改用 switch 模式直接切换到 customDirB，应读取其原有配置而不覆盖
+    const switched = await client2.req('tools/call', {
+      name: 'app_set_data_dir',
+      arguments: { target_dir: customDirB, mode: 'switch' },
+    });
+    assert.equal(switched.result.isError, undefined);
+    assert.equal(switched.result.structuredContent.config.defaultModel, 'gpt-from-dir-b');
+    assert.equal(switched.result.structuredContent.storageInfo.activeDataDir, path.resolve(customDirB));
+
+    // 显式 overwrite 迁移回 customDirA，应覆盖 customDirA 中的 config.json
+    const overwritten = await client2.req('tools/call', {
+      name: 'app_set_data_dir',
+      arguments: { target_dir: customDirA, mode: 'migrate', overwrite: true },
+    });
+    assert.equal(overwritten.result.isError, undefined);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(customDirA, 'config.json'), 'utf8')).defaultModel, 'gpt-from-dir-b');
+
+    // 恢复默认目录（switch 模式）并清除指针文件
+    const resetRes = await client2.req('tools/call', {
+      name: 'app_set_data_dir',
+      arguments: { reset: true, mode: 'switch' },
+    });
+    assert.equal(resetRes.result.isError, undefined);
+    assert.equal(resetRes.result.structuredContent.storageInfo.isCustom, false);
+    assert.equal(resetRes.result.structuredContent.storageInfo.activeDataDir, path.resolve(baseDir));
+    assert.equal(fs.existsSync(path.join(baseDir, 'storage-location.json')), false);
+  } finally {
+    client2.close();
+  }
+
+  // 4. 失效指针兜底：指针指向普通文件或 JSON 损坏时安全回退默认目录、输出告警且不抹除指针文件
+  fs.writeFileSync(
+    path.join(baseDir, 'storage-location.json'),
+    JSON.stringify({ version: 1, customDataDir: filePathNotDir }),
+    'utf8',
+  );
+  const client3 = startServerClient([`--default-data-dir=${baseDir}`]);
+  try {
+    await client3.req('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fallback-test', version: '1.0.0' } });
+    const fb = await client3.req('tools/call', {
+      name: 'app_get_dashboard_state',
+      arguments: { include_skills: false, include_profile: false },
+    });
+    const info = fb.result.structuredContent.storageInfo;
+    assert.equal(info.activeDataDir, path.resolve(baseDir));
+    assert.equal(info.isCustom, false);
+    assert.ok(info.fallbackWarning.length > 0);
+    // 保留原指针文件不被静默删除
+    assert.equal(fs.existsSync(path.join(baseDir, 'storage-location.json')), true);
+  } finally {
+    client3.close();
+  }
+
+  // 5. 运行中任务防护：非锁定模式下存在活跃任务时硬拦截，取消任务后允许立即切换成功
+  const activeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-storage-active-'));
+  t.after(() => fs.rmSync(activeDir, { recursive: true, force: true }));
+  const activeClient = startServerClient([`--default-data-dir=${activeDir}`], {
+    ...createFixtureCli(activeDir),
+    TEMP: activeDir,
+    TMP: activeDir,
+    TMPDIR: activeDir,
+  });
+  try {
+    await activeClient.req('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'active-test', version: '1.0.0' } });
+    const started = await activeClient.req('tools/call', {
+      name: 'codex_exec',
+      arguments: {
+        prompt: '运行中拦截切换测试',
+        cwd: activeDir,
+        sandbox: 'read-only',
+        background: true,
+        skip_git_repo_check: true,
+        inject_rules: false,
+      },
+    });
+    const runJobId = started.result.structuredContent.job_id;
+    assert.ok(runJobId);
+    const blocked = await activeClient.req('tools/call', {
+      name: 'app_set_data_dir',
+      arguments: { target_dir: customDirA, mode: 'switch' },
+    });
+    assert.equal(blocked.result.isError, true);
+    assert.equal(blocked.result.structuredContent.error, 'ACTIVE_JOBS_RUNNING');
+
+    await activeClient.req('tools/call', { name: 'codex_job_cancel', arguments: { job_id: runJobId } });
+    const afterCancel = await activeClient.req('tools/call', {
+      name: 'app_set_data_dir',
+      arguments: { target_dir: customDirA, mode: 'switch' },
+    });
+    assert.equal(afterCancel.result.isError, undefined);
+    assert.equal(afterCancel.result.structuredContent.storageInfo.activeDataDir, path.resolve(customDirA));
+  } finally {
+    activeClient.close();
   }
 });

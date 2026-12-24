@@ -1,6 +1,6 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { resolveDataDirState } from '../server/data-dir.mjs';
 
 const THROTTLE_MS = 60_000;
 
@@ -118,8 +118,13 @@ function handleHook(input) {
   if (typeof conversation !== 'string' || !conversation.trim()) return {};
   const stopping = event === 'Stop';
   if (stopping ? !isNormalStop(input) : event !== 'PreInvocation') return {};
-  const dir = process.env.CODEX_BRIDGE_DATA_DIR?.trim() ||
-    path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'codex-bridge');
+  // 与 MCP Server 共享同一套目录与自定义指针解析逻辑，确保始终读取同一真源目录
+  const { activeDataDir: dir } = resolveDataDirState({
+    argv: [],
+    env: process.env,
+    allowCreate: false,
+    verifyWritable: false,
+  });
   const config = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
   if (!config || typeof config !== 'object' || Array.isArray(config) || config.enableHooks === false) return {};
   const file = path.join(dir, 'hook-state.json');
