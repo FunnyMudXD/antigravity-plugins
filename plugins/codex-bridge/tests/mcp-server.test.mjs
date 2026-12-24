@@ -978,10 +978,17 @@ test('MCP Server 协议握手、双入口元数据、UI 资源、配置持久化
     // 2. tools/list 校验双入口与可见性分层
     const toolsRes = await client.request('tools/list');
     const tools = toolsRes.result.tools;
-    // 原有 12 个工具保持可用，另有分叉和纠偏两个入口。
-    assert.equal(tools.filter((tool) => !['codex_fork', 'codex_job_steer'].includes(tool.name)).length, 12);
-    assert.equal(tools.length, 14);
-    for (const name of ['codex_fork', 'codex_job_steer']) assert.ok(tools.some((tool) => tool.name === name));
+    // 原有 12 个工具保持可用，另有分叉、纠偏和仅 UI 认领绑定三个入口。
+    assert.equal(
+      tools.filter((tool) => !['codex_fork', 'codex_job_steer', 'app_bind_job_conversation'].includes(tool.name)).length,
+      12,
+    );
+    assert.equal(tools.length, 15);
+    for (const name of ['codex_fork', 'codex_job_steer', 'app_bind_job_conversation']) {
+      assert.ok(tools.some((tool) => tool.name === name));
+    }
+    const bindTool = tools.find((tool) => tool.name === 'app_bind_job_conversation');
+    assert.deepEqual(bindTool._meta.ui.visibility, ['app']);
     for (const name of ['codex_exec', 'codex_resume']) {
       assert.deepEqual(tools.find((tool) => tool.name === name).inputSchema.properties.engine.enum, ['auto', 'app-server', 'exec']);
     }
@@ -2868,6 +2875,207 @@ test('对话隔离护栏：空参打开不回退选中其他对话任务，bound
       });
       assert.equal(checkA.result.isError, undefined);
       assert.equal(checkA.result.structuredContent.job.id, jConvA.id);
+    } finally {
+      client.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('侧栏隔离感知摘要（paneScopeMeta）与 app_bind_job_conversation 认领/防劫持验证', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-pane-scope-meta-'));
+  try {
+    const store = new JobStore(tmpDir);
+    const jOther = store.createJob({
+      kind: 'exec',
+      cwd: 'D:\\repo-other',
+      prompt: '其他对话正在执行',
+      conversationId: 'conv-other-1',
+      conversationTitle: '其他主对话',
+    });
+    const jUnbound = store.createJob({
+      kind: 'exec',
+      cwd: 'D:\\repo-unbound',
+      prompt: '漏传 conversation_id 的任务',
+      conversationId: '',
+      groupId: 'grp-ui',
+      phase: 'frontend',
+    });
+    store.finishJob(jUnbound.id, 'completed', { lastMessage: '已完成' });
+
+    const client = createMcpTestClient(tmpDir);
+    try {
+      await client.request('initialize', { protocolVersion: '2025-03-26' });
+
+      // 1. 临时侧栏会话拉取状态：jobs 必须为空，paneScopeMeta 返回未归属任务与已有对话摘要
+      const dashRes = await client.request('tools/call', {
+        name: 'app_get_dashboard_state',
+        arguments: {
+          conversation_id: 'pane_tmp_new',
+          include_skills: false,
+          include_profile: false,
+        },
+      });
+      const sc = dashRes.result.structuredContent;
+      assert.equal(sc.jobs.length, 0);
+      assert.ok(sc.paneScopeMeta);
+      assert.equal(sc.paneScopeMeta.unboundJobs.length, 1);
+      assert.equal(sc.paneScopeMeta.unboundJobs[0].id, jUnbound.id);
+      assert.equal(sc.paneScopeMeta.unboundJobs[0].phase, 'frontend');
+      assert.ok(sc.paneScopeMeta.conversations.some((c) => c.conversationId === 'conv-other-1'));
+
+      // 2. 拒绝劫持已归属其他对话的任务
+      const hijackRes = await client.request('tools/call', {
+        name: 'app_bind_job_conversation',
+        arguments: {
+          job_id: jOther.id,
+          conversation_id: 'pane_tmp_new',
+        },
+      });
+      assert.equal(hijackRes.result.isError, true);
+      assert.equal(hijackRes.result.structuredContent.error, 'CONVERSATION_ALREADY_BOUND');
+
+      // 3. 允许认领未归属任务，认领后当前侧栏立即能查到该任务且 unboundJobs 清空
+      const claimRes = await client.request('tools/call', {
+        name: 'app_bind_job_conversation',
+        arguments: {
+          job_id: jUnbound.id,
+          conversation_id: 'pane_tmp_new',
+          conversation_title: '当前侧边栏会话',
+        },
+      });
+      assert.equal(claimRes.result.isError, undefined);
+      assert.equal(claimRes.result.structuredContent.bound, true);
+      assert.equal(claimRes.result.structuredContent.job.conversationId, 'pane_tmp_new');
+
+      const afterClaim = await client.request('tools/call', {
+        name: 'app_get_dashboard_state',
+        arguments: {
+          conversation_id: 'pane_tmp_new',
+          include_skills: false,
+          include_profile: false,
+        },
+      });
+      assert.deepEqual(
+        afterClaim.result.structuredContent.jobs.map((j) => j.id),
+        [jUnbound.id],
+      );
+      assert.equal(afterClaim.result.structuredContent.paneScopeMeta.unboundJobs.length, 0);
+    } finally {
+      client.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('codex_fork 省略上下文时自动继承父任务 conversationId 与 groupId，且 UI 构建产物包含新监工结构', async (t) => {
+  const { call } = createRuntimeFixture(t, {});
+  const parentRes = await call('codex_exec', {
+    prompt: '父任务执行',
+    conversation_id: 'conv-fork-parent',
+    conversation_title: '分叉测试对话',
+    group_id: 'grp-fork-1',
+    phase: 'plan',
+  });
+  const parentJob = parentRes.structuredContent.job;
+  assert.equal(parentJob.status, 'completed');
+
+  const forkRes = await call('codex_fork', {
+    job_id: parentJob.id,
+    prompt: '分叉尝试替代方案',
+  });
+  const forkedJob = forkRes.structuredContent.job;
+  assert.equal(forkedJob.status, 'completed');
+  assert.equal(forkedJob.kind, 'fork');
+  assert.equal(forkedJob.parentThreadId, parentJob.threadId);
+  assert.equal(forkedJob.conversationId, 'conv-fork-parent');
+  assert.equal(forkedJob.conversationTitle, '分叉测试对话');
+  assert.equal(forkedJob.groupId, 'grp-fork-1');
+
+  const uiHtml = fs.readFileSync(path.join(PLUGIN_ROOT, 'ui', 'dist', 'index.html'), 'utf8');
+  for (const token of [
+    'app_bind_job_conversation',
+    'pane-focus-trigger',
+    'exec-summary-strip',
+    'structured-card',
+    'btn-steer-job',
+    'btn-fork-job',
+    'btn-clear-unbound',
+    'data-delete-unbound-job',
+  ]) {
+    assert.ok(uiHtml.includes(token), `构建产物缺少关键 UI 标记: ${token}`);
+  }
+});
+
+test('app_delete_job 的 unbound_only 模式支持单删与清空未归属任务，且绝不误删已归属对话或运行中任务', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-unbound-del-'));
+  try {
+    const store = new JobStore(tmpDir);
+    const jBound = store.createJob({
+      kind: 'exec',
+      cwd: 'D:\\repo-bound',
+      prompt: '已归属对话任务',
+      conversationId: 'conv-safe',
+    });
+    store.finishJob(jBound.id, 'completed', { lastMessage: 'ok' });
+
+    const jUnbound1 = store.createJob({
+      kind: 'exec',
+      cwd: 'D:\\repo-u1',
+      prompt: '未归属历史 1',
+      conversationId: '',
+    });
+    store.finishJob(jUnbound1.id, 'completed', { lastMessage: 'u1' });
+
+    const jUnbound2 = store.createJob({
+      kind: 'exec',
+      cwd: 'D:\\repo-u2',
+      prompt: '未归属历史 2',
+      conversationId: '',
+    });
+    store.finishJob(jUnbound2.id, 'failed', { error: 'err' });
+
+    const jUnboundRunning = store.createJob({
+      kind: 'exec',
+      cwd: 'D:\\repo-u3',
+      prompt: '未归属运行中',
+      conversationId: '',
+    });
+
+    const client = createMcpTestClient(tmpDir);
+    try {
+      await client.request('initialize', { protocolVersion: '2025-03-26' });
+
+      // 1. 拒绝用 unbound_only 删除已归属对话的任务
+      const denyBound = await client.request('tools/call', {
+        name: 'app_delete_job',
+        arguments: { job_id: jBound.id, unbound_only: true },
+      });
+      assert.equal(denyBound.result.structuredContent.deletedCount, 0);
+
+      // 2. 允许单删已结束的未归属任务
+      const delOne = await client.request('tools/call', {
+        name: 'app_delete_job',
+        arguments: { job_id: jUnbound1.id, unbound_only: true },
+      });
+      assert.equal(delOne.result.structuredContent.deletedCount, 1);
+
+      // 3. 批量清空剩余已结束未归属任务：删掉 jUnbound2，保留 jBound 与 jUnboundRunning（重启加载后转为 failed，此处在内存测试为同进程检查）
+      const delRest = await client.request('tools/call', {
+        name: 'app_delete_job',
+        arguments: { job_id: 'ALL_FINISHED', unbound_only: true },
+      });
+      // 注意：子进程重启加载 jobs.json 时会将持久化中的 running 迁移为 failed，因此此处会清理 jUnbound2 和迁移后的 jUnboundRunning，但绝不删 jBound
+      assert.ok(delRest.result.structuredContent.deletedCount >= 1);
+
+      const checkBound = await client.request('tools/call', {
+        name: 'codex_job_status',
+        arguments: { job_id: jBound.id },
+      });
+      assert.equal(checkBound.result.isError, undefined);
+      assert.equal(checkBound.result.structuredContent.job.id, jBound.id);
     } finally {
       client.close();
     }

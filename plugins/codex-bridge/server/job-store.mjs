@@ -825,6 +825,7 @@ export class JobStore {
    * @returns {{ deletedCount: number }} 删除条数
    */
   deleteJob(jobId, filter = '') {
+    const unboundOnly = typeof filter === 'object' && filter ? filter.unboundOnly === true : false;
     if (jobId === 'ALL_FINISHED') {
       const cwdFilter = typeof filter === 'string' ? filter : filter?.cwd || '';
       const cwdsFilter =
@@ -844,9 +845,13 @@ export class JobStore {
       let deletedCount = 0;
       for (const [id, job] of this.jobs.entries()) {
         if (job.status !== 'running') {
+          const jobConv = String(job.conversationId || '').trim();
+          // 仅清理未归属任务模式：严格跳过所有已归属对话的任务
+          if (unboundOnly && jobConv) {
+            continue;
+          }
           // 当同时传入 conversationId 或 jobIds 时：严禁通过 jobIds 误删已明确归属于其他对话的任务
-          if (convFilter || targetJobIds.size > 0) {
-            const jobConv = String(job.conversationId || '').trim();
+          if (!unboundOnly && (convFilter || targetJobIds.size > 0)) {
             const matchConv = Boolean(convFilter) && jobConv === convFilter;
             const matchJobId =
               targetJobIds.has(id) && (!jobConv || (Boolean(convFilter) && jobConv === convFilter));
@@ -873,6 +878,10 @@ export class JobStore {
 
     const job = this.jobs.get(jobId);
     if (!job || job.status === 'running') {
+      return { deletedCount: 0 };
+    }
+    // 仅允许删除未归属任务时，拒绝删除已绑定对话的任务
+    if (unboundOnly && String(job.conversationId || '').trim()) {
       return { deletedCount: 0 };
     }
     this.jobs.delete(jobId);

@@ -489,6 +489,10 @@ const TOOLS = [
           items: { type: 'string' },
           description: '可选：仅清空指定任务 ID 集合内的已结束任务（可与 conversation_id 联合使用）',
         },
+        unbound_only: {
+          type: 'boolean',
+          description: '可选：仅删除未归属任何对话（conversationId 为空）的已结束任务，防止误删其他对话记录',
+        },
       },
       required: ['job_id'],
     },
@@ -503,6 +507,23 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {},
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  {
+    name: 'app_bind_job_conversation',
+    title: '认领未归属任务到当前会话（仅 UI）',
+    description: '将尚未归属任何对话（conversationId 为空）的任务显式绑定到当前侧边栏会话；拒绝劫持已归属其他对话的任务。',
+    inputSchema: {
+      type: 'object',
+      required: ['job_id', 'conversation_id'],
+      properties: {
+        job_id: { type: 'string', description: '待认领的未归属任务 ID' },
+        conversation_id: { type: 'string', description: '目标侧边栏会话或对话 ID' },
+        conversation_title: { type: 'string', description: '可选：目标会话显示标题' },
+      },
     },
     _meta: {
       ui: { visibility: ['app'] },
@@ -748,6 +769,88 @@ function getDashboardSkills(cwd = '') {
 }
 
 /**
+ * 构建对话侧栏隔离感知摘要，在不穿透其他对话任务明细的前提下提示未归属任务与可切换会话
+ * @param {object[]} allJobs 全量近期任务列表
+ * @param {string} activeConvId 当前侧边栏绑定的对话或临时会话 ID
+ * @returns {{ otherRunningCount: number, unboundJobs: object[], conversations: object[] }} 轻量隔离感知摘要
+ */
+function buildPaneScopeMeta(allJobs, activeConvId) {
+  const cleanedActive = String(activeConvId || '').trim();
+  let otherRunningCount = 0;
+  let unboundTotalCount = 0;
+  let unboundFinishedCount = 0;
+  const unboundJobs = [];
+  const convMap = new Map();
+
+  for (const job of allJobs) {
+    const jobConv = String(job.conversationId || '').trim();
+    if (!jobConv) {
+      unboundTotalCount += 1;
+      if (job.status !== 'running') unboundFinishedCount += 1;
+      if (unboundJobs.length < 12) {
+        unboundJobs.push({
+          id: job.id,
+          status: job.status,
+          kind: job.kind,
+          engine: job.engine || 'exec',
+          phase: job.phase || '',
+          groupId: job.groupId || '',
+          cwd: job.cwd || '',
+          elapsedSec: job.elapsedSec ?? 0,
+          updatedAt: job.updatedAt || job.createdAt || '',
+          promptPreview: String(job.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+        });
+      }
+      continue;
+    }
+
+    if (jobConv !== cleanedActive) {
+      if (job.status === 'running') {
+        otherRunningCount += 1;
+      }
+      // 仅聚合真实主对话供侧栏切换关联，不暴露其他窗口的临时 pane_ 会话
+      if (!jobConv.startsWith('pane_')) {
+        const existing = convMap.get(jobConv);
+        const ts = job.updatedAt || job.createdAt || '';
+        if (existing) {
+          existing.totalCount += 1;
+          if (job.status === 'running') existing.runningCount += 1;
+          if (!existing.conversationTitle && job.conversationTitle) {
+            existing.conversationTitle = job.conversationTitle;
+          }
+          if (ts > existing.latestUpdatedAt) {
+            existing.latestUpdatedAt = ts;
+          }
+        } else {
+          convMap.set(jobConv, {
+            conversationId: jobConv,
+            conversationTitle: String(job.conversationTitle || '').trim(),
+            runningCount: job.status === 'running' ? 1 : 0,
+            totalCount: 1,
+            latestUpdatedAt: ts,
+          });
+        }
+      }
+    }
+  }
+
+  const conversations = Array.from(convMap.values())
+    .sort((a, b) => {
+      if (b.runningCount !== a.runningCount) return b.runningCount - a.runningCount;
+      return String(b.latestUpdatedAt || '').localeCompare(String(a.latestUpdatedAt || ''));
+    })
+    .slice(0, 8);
+
+  return {
+    otherRunningCount,
+    unboundTotalCount,
+    unboundFinishedCount,
+    unboundJobs,
+    conversations,
+  };
+}
+
+/**
  * 裁剪非选中任务的重字段（时间线、长提示词、大段汇报与 Diff），用于轻量轮询降低 IPC 序列化压力
  * @param {object} job 完整任务快照
  * @returns {object} 列表展示用的轻量任务摘要
@@ -895,6 +998,7 @@ async function handleToolCall(name, args = {}) {
           availableSkills,
           config,
           jobs: lightJobs,
+          ...(activeConversationId ? { paneScopeMeta: buildPaneScopeMeta(jobs, activeConversationId) } : {}),
           codexProfile,
         };
         return toolResult(
@@ -923,6 +1027,10 @@ async function handleToolCall(name, args = {}) {
         // 先校验原始指令，避免规则前缀掩盖空输入。分叉的真实目录必须在检查写锁之前确定。
         if (typeof args.prompt !== 'string' || !args.prompt.trim()) throw new Error('prompt 不能为空');
         const parent = name === 'codex_fork' ? resolveForkParent(args, jobStore) : null;
+        // 分叉任务在调用方省略上下文时，自动继承父任务的对话归属、项目名与分组，避免侧栏掉单
+        const parentJob = parent
+          ? (args.job_id ? jobStore.getJob(args.job_id) : jobStore.findJobByThreadId(parent.parentThreadId))
+          : null;
         const targetCwd = args.cwd || parent?.cwd || cfg.defaultCwd;
         const effectiveSchemaPreset =
           args.schema_preset !== undefined ? args.schema_preset : preset?.schemaPreset || '';
@@ -949,12 +1057,13 @@ async function handleToolCall(name, args = {}) {
           {
             kind: parent ? 'fork' : 'exec',
             parentThreadId: parent?.parentThreadId,
+            groupId: parentJob?.groupId || '',
             source: args.source || 'model',
             prompt: finalPrompt,
             cwd: targetCwd,
-            conversationId: String(args.conversation_id || '').trim(),
-            conversationTitle: String(args.conversation_title || '').trim(),
-            projectName: String(args.project_name || '').trim(),
+            conversationId: String(args.conversation_id || '').trim() || parentJob?.conversationId || '',
+            conversationTitle: String(args.conversation_title || '').trim() || parentJob?.conversationTitle || '',
+            projectName: String(args.project_name || '').trim() || parentJob?.projectName || '',
             presetId: preset?.id || '',
             model: args.model !== undefined ? args.model : preset?.model || cfg.defaultModel,
             reasoningEffort:
@@ -1184,7 +1293,8 @@ async function handleToolCall(name, args = {}) {
 
       case 'app_get_dashboard_state': {
         const config = configStore.getConfig();
-        let jobs = jobStore.listJobs(50);
+        const allJobs = jobStore.listJobs(50);
+        let jobs = allJobs;
 
         const convId = String(args.conversation_id || '').trim();
         const boundIds = new Set(
@@ -1192,7 +1302,8 @@ async function handleToolCall(name, args = {}) {
             ? args.bound_job_ids.map((id) => String(id || '').trim()).filter(Boolean)
             : [],
         );
-        if (convId || boundIds.size > 0) {
+        const isScopedPane = Boolean(convId) || boundIds.size > 0;
+        if (isScopedPane) {
           jobs = jobs.filter((j) => {
             const jobConv = String(j.conversationId || '').trim();
             const matchConv = Boolean(convId) && jobConv === convId;
@@ -1214,12 +1325,39 @@ async function handleToolCall(name, args = {}) {
         const state = {
           config,
           jobs,
+          ...(isScopedPane ? { paneScopeMeta: buildPaneScopeMeta(allJobs, convId) } : {}),
           activeProjectCwd: '',
           ...(includeSkills ? { availableSkills: getDashboardSkills(config.defaultCwd || '') } : {}),
           ...(includeProfile ? { codexProfile: readCodexProfile() } : {}),
           serverTime: new Date().toISOString(),
         };
         return toolResult('ok', state);
+      }
+
+      case 'app_bind_job_conversation': {
+        const jobId = String(args.job_id || '').trim();
+        const convId = String(args.conversation_id || '').trim();
+        const convTitle = String(args.conversation_title || '').trim();
+        if (!jobId || !convId) {
+          return toolResult('job_id 与 conversation_id 均不能为空', { error: 'INVALID_ARGUMENT', bound: false }, true);
+        }
+        const existing = jobStore.getJob(jobId);
+        if (!existing) {
+          return toolResult(`未找到任务 ${jobId}`, { error: 'NOT_FOUND', bound: false }, true);
+        }
+        const existingConv = String(existing.conversationId || '').trim();
+        // 严格禁止劫持已归属其他对话的任务，保证侧栏隔离不可被绕过
+        if (existingConv && existingConv !== convId) {
+          return toolResult(
+            `任务 ${jobId} 已归属其他对话（${existingConv}），拒绝跨对话认领`,
+            { error: 'CONVERSATION_ALREADY_BOUND', bound: false, ownerConversationId: existingConv },
+            true,
+          );
+        }
+        const updated = existingConv === convId
+          ? existing
+          : jobStore.bindJobConversation(jobId, convId, convTitle);
+        return toolResult(`已将任务 ${jobId} 绑定到当前会话`, { bound: true, job: updated });
       }
 
       case 'app_save_config': {
@@ -1240,6 +1378,7 @@ async function handleToolCall(name, args = {}) {
           projectName: args.project_name || '',
           conversationId: convId,
           jobIds: Array.from(boundIds),
+          unboundOnly: args.unbound_only === true,
         });
         let remainingJobs = jobStore.listJobs(50);
         if (convId || boundIds.size > 0) {
